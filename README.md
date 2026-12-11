@@ -9,7 +9,9 @@ Public, documentation-only repository for external AI & owner verification of Re
 
 ## Phase 1B Review Package (`2026-12-11`) — Priority Links
 
-1. **Phase 1B Final Artifact Consistency Audit (1292 vs 1386 root cause + byte-for-byte identity + all 9 code checks + 70/70 tests PASS):**
+1. **Phase 1B Verification Branch Push Report (STOPPED cleanly on Pre-Push Check #7 — 4 untracked archived reports):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_VERIFICATION_BRANCH_PUSH_REPORT.md
+2. **Phase 1B Final Artifact Consistency Audit (1292 vs 1386 root cause + byte-for-byte identity + all 9 code checks + 70/70 tests PASS):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_FINAL_ARTIFACT_CONSISTENCY_AUDIT.md
 2. **Phase 1B Final Review Correction Report (`verify/phase-1b-staging-harness` @ `1eea6de6` / report `4cc216de`, `70/70` local tests PASS):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md
