@@ -1,9 +1,9 @@
 diff --git a/.github/workflows/phase1b-staging-verify.yml b/.github/workflows/phase1b-staging-verify.yml
 new file mode 100644
-index 0000000..4e0f250
+index 0000000..57101cb
 --- /dev/null
 +++ b/.github/workflows/phase1b-staging-verify.yml
-@@ -0,0 +1,938 @@
+@@ -0,0 +1,1386 @@
 +name: RelayNest Phase 1B Staging Verification
 +
 +on:
@@ -15,25 +15,45 @@ index 0000000..4e0f250
 +        type: string
 +        default: '05890f7f34627d567445b689896aa5eb5e1e4243'
 +      approved_harness_sha:
-+        description: 'Pinned 40-char commit SHA on verify/phase-1b-staging-harness (required for full_staging_verify)'
++        description: 'Pinned 40-char commit SHA on verify/phase-1b-staging-harness (required for full_staging_verify or recovery_cleanup)'
 +        required: false
 +        type: string
 +        default: ''
 +      mode:
-+        description: 'Execution mode: read_only_preflight or full_staging_verify'
++        description: 'Execution mode: read_only_preflight, full_staging_verify, or recovery_cleanup'
 +        required: true
 +        type: choice
 +        default: 'read_only_preflight'
 +        options:
 +          - read_only_preflight
 +          - full_staging_verify
++          - recovery_cleanup
 +      confirm_staging_deploy:
 +        description: 'Type CONFIRM_STAGING_ONLY to authorize Jobs B-F (ignored in read_only_preflight)'
 +        required: true
 +        type: string
 +        default: 'PREVIEW_ONLY'
++      confirm_staging_write_freeze:
++        description: 'Type YES_STAGING_EXCLUSIVE_FREEZE to confirm no concurrent admin/credential writes on staging'
++        required: true
++        type: string
++        default: 'NO'
++      confirm_isolated_staging_d1:
++        description: 'Explicitly confirm staging D1 isolation before allowing Job E synthetic budget tests'
++        required: false
++        type: boolean
++        default: false
++      existing_encryption_key_policy:
++        description: 'Compatibility decision when CREDENTIAL_ENCRYPTION_KEY already exists and credentials==0'
++        required: true
++        type: choice
++        default: 'halt_if_existing_key'
++        options:
++          - halt_if_existing_key
++          - preserve_existing_key
++          - align_zero_creds_only
 +      mock_provider_base_url:
-+        description: 'Owner-controlled HTTPS port-443 mock origin (required for full_staging_verify, e.g. https://mock.example.workers.dev)'
++        description: 'Owner-controlled HTTPS port-443 mock origin (required for full_staging_verify)'
 +        required: false
 +        type: string
 +        default: ''
@@ -47,6 +67,16 @@ index 0000000..4e0f250
 +        required: false
 +        type: boolean
 +        default: false
++      recovery_run_id:
++        description: 'Exact recorded runId from incomplete staging_verify_run journal (recovery_cleanup mode only)'
++        required: false
++        type: string
++        default: ''
++      confirm_recovery_cleanup:
++        description: 'Type CONFIRM_RECOVERY_CLEANUP_ONLY to authorize owner-approved abrupt-cancel recovery'
++        required: true
++        type: string
++        default: 'PREVIEW_ONLY'
 +
 +permissions:
 +  contents: read
@@ -67,16 +97,19 @@ index 0000000..4e0f250
 +  job_a_read_only_preflight:
 +    name: Job A — Read-Only Cloudflare & Staging Preflight
 +    runs-on: ubuntu-latest
++    # Strictly NO environment: staging — Job A uses ONLY dedicated read-only Cloudflare credentials
++    # (Account Settings:Read, Workers Scripts:Read, Workers KV Storage:Read, D1:Read) and cannot access staging write/encryption secrets.
 +    defaults:
 +      run:
 +        working-directory: backend-runtime/backend
 +    env:
-+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_READONLY_API_TOKEN }}
 +      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 +    outputs:
 +      preflight_ok: ${{ steps.identity.outputs.preflight_ok }}
 +      migrations_clean: ${{ steps.db_inspect.outputs.migrations_clean }}
 +      harness_verified: ${{ steps.harness_verify.outputs.harness_verified }}
++      incomplete_runs_count: ${{ steps.db_inspect.outputs.incomplete_runs_count }}
 +      existing_credentials_count: ${{ steps.db_inspect.outputs.existing_credentials_count }}
 +      encryption_key_present: ${{ steps.identity.outputs.encryption_key_present }}
 +      baseline_counts_json: ${{ steps.db_inspect.outputs.baseline_counts_json }}
@@ -92,9 +125,9 @@ index 0000000..4e0f250
 +            exit 1
 +          fi
 +          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
-+          if [ "${{ inputs.mode }}" = "full_staging_verify" ]; then
++          if [ "${{ inputs.mode }}" != "read_only_preflight" ]; then
 +            if ! [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-+              echo "ERROR: approved_harness_sha must be a pinned 40-char lowercase hex commit SHA for full_staging_verify."
++              echo "ERROR: approved_harness_sha must be a pinned 40-char lowercase hex commit SHA for ${{ inputs.mode }} mode."
 +              exit 1
 +            fi
 +          elif [ -n "$HARNESS_SHA" ] && ! [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -116,7 +149,7 @@ index 0000000..4e0f250
 +          path: harness
 +          fetch-depth: 0
 +
-+      - name: Verify harness commit membership and strict path scope
++      - name: Verify harness commit ancestry, zero untracked/executable files & strict allowlist (fail-closed)
 +        id: harness_verify
 +        shell: bash
 +        working-directory: ${{ github.workspace }}
@@ -135,29 +168,64 @@ index 0000000..4e0f250
 +            exit 1
 +          fi
 +
-+          git -C harness fetch --no-tags origin "${EXPECTED_HARNESS_BRANCH}"
-+          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" || true
++          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" "${EXPECTED_HARNESS_BRANCH}"
 +          if ! git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"; then
 +            echo "ERROR: $HARNESS_SHA is not contained in origin/${EXPECTED_HARNESS_BRANCH}."
 +            exit 1
 +          fi
++          if ! git -C harness merge-base --is-ancestor "${EXPECTED_BACKEND_SHA}" "$HARNESS_SHA"; then
++            echo "ERROR: $HARNESS_SHA does not descend from immutable main ${EXPECTED_BACKEND_SHA}."
++            exit 1
++          fi
 +
-+          CHANGED_FILES=$(git -C harness diff --name-only "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
-+          echo "=== HARNESS CHANGED FILES (${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}) ==="
-+          echo "$CHANGED_FILES"
++          UNTRACKED=$(git -C harness status --porcelain --untracked-files=all)
++          if [ -n "$UNTRACKED" ]; then
++            echo "ERROR: Untracked or dirty files found in harness checkout:"
++            echo "$UNTRACKED"
++            exit 1
++          fi
++
++          CHANGED_RAW=$(git -C harness diff --raw "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
++          echo "=== HARNESS DIFF SUMMARY (${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}) ==="
++          echo "$CHANGED_RAW"
 +          node -e '
-+            const files = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
-+            const allowed = (p) =>
-+              p === ".github/workflows/phase1b-staging-verify.yml" ||
-+              p.startsWith("backend/scripts/phase1b-staging/") ||
-+              p === "backend/tests/phase1b-staging-harness.test.ts" ||
-+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md";
-+            const violations = files.filter((f) => !allowed(f));
-+            if (files.length === 0 || violations.length > 0) {
-+              console.error("Disallowed or empty harness diff:", violations);
++            const lines = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
++            if (lines.length === 0) {
++              console.error("Empty harness diff.");
 +              process.exit(1);
 +            }
-+          ' "$CHANGED_FILES"
++            const allowed = (p) =>
++              p === ".github/workflows/phase1b-staging-verify.yml" ||
++              p === "backend/tests/phase1b-staging-harness.test.ts" ||
++              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md" ||
++              p === "PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md" ||
++              (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
++            for (const line of lines) {
++              const tabIdx = line.indexOf("\t");
++              const meta = line.slice(0, tabIdx).trim().split(/\s+/);
++              const filePath = line.slice(tabIdx + 1).trim();
++              const newMode = meta[1] || "";
++              if (newMode === "100755" || newMode === "120000") {
++                console.error("Disallowed executable/symlink mode in harness:", newMode, filePath);
++                process.exit(1);
++              }
++              if (filePath.startsWith("backend/src/") || filePath.startsWith("backend/migrations/")) {
++                console.error("Runtime/migration path modified in harness:", filePath);
++                process.exit(1);
++              }
++              if (!allowed(filePath)) {
++                console.error("Disallowed file path in harness diff:", filePath);
++                process.exit(1);
++              }
++            }
++            const fs = require("fs");
++            const wf = fs.readFileSync("harness/.github/workflows/phase1b-staging-verify.yml", "utf8");
++            const failOpenRe = new RegExp("\\|\\|\\s*" + "true\\b");
++            if (failOpenRe.test(wf)) {
++              console.error("Workflow contains forbidden fail-open fallback.");
++              process.exit(1);
++            }
++          ' "$CHANGED_RAW"
 +          echo "harness_verified=true" >> "$GITHUB_OUTPUT"
 +
 +      - name: Verify runtime commit & staging config in wrangler.toml
@@ -243,11 +311,11 @@ index 0000000..4e0f250
 +          done
 +          test "$KV_MATCHED" = "true"
 +
-+          # 4. Inspect staging Worker deployments (strictly fail-closed, NO || true)
++          # 4. Inspect staging Worker deployments (strictly fail-closed)
 +          echo "=== WRANGLER DEPLOYMENTS LIST (--env staging) ==="
 +          pnpm exec wrangler deployments list --env staging
 +
-+          # 5. Inspect Worker secret NAMES only (strictly fail-closed, NO empty JSON fallback)
++          # 5. Inspect Worker secret NAMES only (strictly fail-closed)
 +          echo "=== STAGING SECRET NAMES ONLY ==="
 +          SEC_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
 +            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${EXPECTED_WORKER_NAME}/secrets")
@@ -265,7 +333,7 @@ index 0000000..4e0f250
 +          echo "encryption_key_present=$ENC_PRESENT" >> "$GITHUB_OUTPUT"
 +          echo "preflight_ok=true" >> "$GITHUB_OUTPUT"
 +
-+      - name: Inspect D1 migrations & snapshot table counts (fail-closed on pending/uncertain migrations)
++      - name: Inspect D1 migrations, incomplete runs & snapshot table counts (read-only fail-closed)
 +        id: db_inspect
 +        shell: bash
 +        run: |
@@ -300,6 +368,19 @@ index 0000000..4e0f250
 +            console.log("VERIFIED_APPLIED_MIGRATIONS:", JSON.stringify(rows));
 +          ' "$APPLIED_MIG_JSON"
 +          echo "migrations_clean=true" >> "$GITHUB_OUTPUT"
++
++          echo "=== CHECK FOR INCOMPLETE PRIOR TEST RUNS ==="
++          INCOMPLETE_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
++            --command "SELECT id, resource_id, created_at FROM audit_events WHERE resource_type = 'staging_verify_run' AND action = 'staging.verify.in_progress' ORDER BY created_at DESC;")
++          INCOMPLETE_CNT=$(node -e '
++            const data = JSON.parse(process.argv[1]);
++            const rows = data?.[0]?.results || [];
++            if (rows.length > 0) {
++              console.error("INCOMPLETE STAGING RUNS DETECTED:", JSON.stringify(rows));
++            }
++            process.stdout.write(String(rows.length));
++          ' "$INCOMPLETE_JSON")
++          echo "incomplete_runs_count=$INCOMPLETE_CNT" >> "$GITHUB_OUTPUT"
 +
 +          echo "=== TABLE COUNTS SNAPSHOT (READ-ONLY) ==="
 +          COUNTS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
@@ -350,14 +431,16 @@ index 0000000..4e0f250
 +          } >> "$GITHUB_OUTPUT"
 +
 +  job_b_deploy_staging:
-+    name: Job B — Isolated Staging Deploy (--env staging ONLY)
++    name: Job B — Isolated Staging Deploy & Zero-Race Key Gate (--env staging ONLY)
 +    needs: [job_a_read_only_preflight]
 +    if: >-
 +      needs.job_a_read_only_preflight.outputs.preflight_ok == 'true' &&
 +      needs.job_a_read_only_preflight.outputs.migrations_clean == 'true' &&
 +      needs.job_a_read_only_preflight.outputs.harness_verified == 'true' &&
++      needs.job_a_read_only_preflight.outputs.incomplete_runs_count == '0' &&
 +      inputs.mode == 'full_staging_verify' &&
 +      inputs.confirm_staging_deploy == 'CONFIRM_STAGING_ONLY' &&
++      inputs.confirm_staging_write_freeze == 'YES_STAGING_EXCLUSIVE_FREEZE' &&
 +      inputs.approved_backend_sha == '05890f7f34627d567445b689896aa5eb5e1e4243'
 +    runs-on: ubuntu-latest
 +    environment: staging
@@ -365,11 +448,10 @@ index 0000000..4e0f250
 +      run:
 +        working-directory: backend-runtime/backend
 +    env:
-+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_STAGING_WRITE_API_TOKEN }}
 +      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 +      STAGING_CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.STAGING_CREDENTIAL_ENCRYPTION_KEY }}
-+      EXISTING_CREDENTIALS_COUNT: ${{ needs.job_a_read_only_preflight.outputs.existing_credentials_count }}
-+      ENCRYPTION_KEY_PRESENT: ${{ needs.job_a_read_only_preflight.outputs.encryption_key_present }}
++      PREFLIGHT_CREDENTIALS_COUNT: ${{ needs.job_a_read_only_preflight.outputs.existing_credentials_count }}
 +    outputs:
 +      staging_url: ${{ steps.deploy.outputs.staging_url }}
 +
@@ -380,77 +462,172 @@ index 0000000..4e0f250
 +          ref: ${{ inputs.approved_backend_sha }}
 +          path: backend-runtime
 +
-+      - name: Verify runtime commit, mock URL & encryption key lifecycle safety
++      - name: Checkout pinned verification harness commit
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_harness_sha }}
++          path: harness
++          fetch-depth: 0
++
++      - name: Verify runtime & harness commits fail-closed (strict)
 +        shell: bash
++        working-directory: ${{ github.workspace }}
 +        run: |
 +          set -euo pipefail
-+          test "$(git rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
-+          test ! -f migrations/0005_accounts.sql
++          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
++          test "$(git -C backend-runtime rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
++          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
++          test ! -f backend-runtime/backend/migrations/0005_accounts.sql
++          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" "${EXPECTED_HARNESS_BRANCH}"
++          git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
++          git -C harness merge-base --is-ancestor "${EXPECTED_BACKEND_SHA}" "$HARNESS_SHA"
++          test -z "$(git -C harness status --porcelain --untracked-files=all)"
 +          if [ -z "${{ inputs.mock_provider_base_url }}" ] || [[ "${{ inputs.mock_provider_base_url }}" != https://* ]]; then
 +            echo "ERROR: mock_provider_base_url must be a valid https:// URL for full_staging_verify."
 +            exit 1
 +          fi
-+          if [ "${EXISTING_CREDENTIALS_COUNT}" != "0" ]; then
-+            echo "ERROR: Staging D1 has ${EXISTING_CREDENTIALS_COUNT} existing credential(s). Refusing to overwrite or risk mismatch with CREDENTIAL_ENCRYPTION_KEY until compatibility and data state are verified."
-+            exit 1
-+          fi
-+          if [ -z "${STAGING_CREDENTIAL_ENCRYPTION_KEY:-}" ]; then
-+            echo "ERROR: Missing STAGING_CREDENTIAL_ENCRYPTION_KEY secret in staging GitHub Environment."
-+            exit 1
-+          fi
-+          echo "::add-mask::${STAGING_CREDENTIAL_ENCRYPTION_KEY}"
++          CHANGED_RAW=$(git -C harness diff --raw "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
 +          node -e '
-+            const raw = Buffer.from(process.env.STAGING_CREDENTIAL_ENCRYPTION_KEY || "", "base64");
-+            if (raw.length !== 32) {
-+              console.error("STAGING_CREDENTIAL_ENCRYPTION_KEY must decode to 32 bytes (AES-256).");
-+              process.exit(1);
++            const lines = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
++            const allowed = (p) =>
++              p === ".github/workflows/phase1b-staging-verify.yml" ||
++              p === "backend/tests/phase1b-staging-harness.test.ts" ||
++              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md" ||
++              p === "PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md" ||
++              (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
++            if (lines.length === 0) process.exit(1);
++            for (const line of lines) {
++              const tabIdx = line.indexOf("\t");
++              const mode = line.slice(0, tabIdx).trim().split(/\s+/)[1] || "";
++              const filePath = line.slice(tabIdx + 1).trim();
++              if (mode === "100755" || mode === "120000" || !allowed(filePath)) {
++                console.error("Disallowed harness change:", mode, filePath);
++                process.exit(1);
++              }
 +            }
-+          '
++          ' "$CHANGED_RAW"
 +
 +      - name: Setup Node.js and pnpm
 +        uses: actions/setup-node@v4
 +        with:
 +          node-version: '22'
 +
-+      - name: Install exact pnpm (12.22.0) and runtime dependencies
++      - name: Install exact pnpm (12.22.0) and compile verified harness
 +        run: |
 +          npm install -g pnpm@12.22.0
 +          pnpm install --frozen-lockfile
++          mkdir -p "${RUNNER_TEMP}/harness"
++          "${GITHUB_WORKSPACE}/backend-runtime/backend/node_modules/.bin/tsc" \
++            "${GITHUB_WORKSPACE}"/harness/backend/scripts/phase1b-staging/*.ts \
++            --outDir "${RUNNER_TEMP}/harness" \
++            --rootDir "${GITHUB_WORKSPACE}/harness/backend/scripts/phase1b-staging" \
++            --module commonjs \
++            --moduleResolution node \
++            --target ES2022 \
++            --strict \
++            --noUncheckedIndexedAccess \
++            --esModuleInterop \
++            --skipLibCheck
++          printf '{"type":"commonjs"}\n' > "${RUNNER_TEMP}/harness/package.json"
 +
-+      - name: Set single lifecycle encryption key once, deploy staging, smoke-check & invalidate smoke admin token
++      - name: Lock staging admin access, recheck credentials & key presence, apply key policy, deploy & smoke test
 +        id: deploy
 +        shell: bash
 +        run: |
 +          set -euo pipefail
-+          echo "::add-mask::${STAGING_CREDENTIAL_ENCRYPTION_KEY}"
++          test -n "${CLOUDFLARE_API_TOKEN:-}"
++          if [ -n "${STAGING_CREDENTIAL_ENCRYPTION_KEY:-}" ]; then
++            echo "::add-mask::${STAGING_CREDENTIAL_ENCRYPTION_KEY}"
++          fi
 +
-+          invalidate_job_b_admin() {
++          # Step 1: Immediately replace OWNER_ADMIN_TOKEN_HASH BEFORE rechecking credentials so no outside admin caller can insert credentials mid-flight.
++          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
++          printf 'touched' > "${RUNNER_TEMP}/job_b_admin_state"
++
++          invalidate_job_b_admin_strict() {
 +            local lock_hash
 +            lock_hash=$(openssl rand -hex 32)
 +            echo "::add-mask::$lock_hash"
-+            printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging >/dev/null || true
++            if printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
++              printf 'INVALIDATED' > "${RUNNER_TEMP}/job_b_admin_state"
++              echo "Job B OWNER_ADMIN_TOKEN_HASH invalidated cleanly (previous token disabled)."
++            else
++              printf 'FAILED' > "${RUNNER_TEMP}/job_b_admin_state"
++              echo "ERROR: ADMIN_TOKEN_INVALIDATION_FAILED in Job B. Do NOT treat cleanup as succeeded; rotate OWNER_ADMIN_TOKEN_HASH manually." >&2
++              return 1
++            fi
 +          }
 +
-+          # Set dedicated staging encryption key ONCE for the entire verification lifecycle (never rotated in C/D/E/F).
-+          if [ "${ENCRYPTION_KEY_PRESENT}" = "true" ]; then
-+            echo "Verified staging D1 has 0 credentials; aligning single lifecycle STAGING_CREDENTIAL_ENCRYPTION_KEY."
-+          else
-+            echo "Initializing single lifecycle STAGING_CREDENTIAL_ENCRYPTION_KEY on staging Worker."
-+          fi
-+          printf '%s' "$STAGING_CREDENTIAL_ENCRYPTION_KEY" | pnpm exec wrangler secret put CREDENTIAL_ENCRYPTION_KEY --env staging
-+
-+          # Rotate ephemeral admin token for smoke verification ONLY; mark before secret put so always() cleanup runs on any failure/cancel.
-+          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
-+          touch "${RUNNER_TEMP}/job_b_admin_active"
-+          trap 'invalidate_job_b_admin' EXIT
++          on_exit_job_b() {
++            local exit_code=$?
++            if [ "$(cat "${RUNNER_TEMP}/job_b_admin_state" 2>/dev/null || echo '')" != "INVALIDATED" ]; then
++              if ! invalidate_job_b_admin_strict; then
++                exit 1
++              fi
++            fi
++            exit "$exit_code"
++          }
++          trap 'on_exit_job_b' EXIT
 +
 +          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
 +          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
 +          echo "::add-mask::$EPHEM_ADMIN"
 +          echo "::add-mask::$EPHEM_HASH"
-+
 +          printf '%s' "$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
 +
++          # Step 2: Re-verify staging D1 UUID identity & recheck live credentials count AFTER locking external admin writes.
++          D1_META=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
++            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/d1/database/${EXPECTED_D1_UUID}")
++          node -e '
++            const res = JSON.parse(process.argv[1]);
++            if (!res.success || res.result?.uuid !== process.env.EXPECTED_D1_UUID || res.result?.name !== process.env.EXPECTED_D1_NAME) {
++              console.error("Staging D1 identity check failed in Job B.");
++              process.exit(1);
++            }
++          ' "$D1_META"
++
++          LIVE_CREDS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
++            --command "SELECT COUNT(*) AS credentials FROM credentials;")
++          LIVE_CREDENTIALS_COUNT=$(node -e '
++            const data = JSON.parse(process.argv[1]);
++            const row = data?.[0]?.results?.[0];
++            if (!row || typeof row.credentials !== "number" || !Number.isInteger(row.credentials)) {
++              console.error("Failed live credential recheck query in Job B.");
++              process.exit(1);
++            }
++            process.stdout.write(String(row.credentials));
++          ' "$LIVE_CREDS_JSON")
++
++          SEC_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
++            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${EXPECTED_WORKER_NAME}/secrets")
++          LIVE_ENC_PRESENT=$(node -e '
++            const res = JSON.parse(process.argv[1]);
++            if (!res.success || !Array.isArray(res.result)) process.exit(1);
++            process.stdout.write(res.result.some((s) => s.name === "CREDENTIAL_ENCRYPTION_KEY") ? "true" : "false");
++          ' "$SEC_JSON")
++
++          # Step 3: Evaluate encryption key lifecycle decision cleanly using tested key-gate helper.
++          DECISION_JSON=$(STAGING_HARNESS_JOB=key-gate \
++            PREFLIGHT_CREDENTIALS_COUNT="${PREFLIGHT_CREDENTIALS_COUNT}" \
++            LIVE_CREDENTIALS_COUNT="${LIVE_CREDENTIALS_COUNT}" \
++            LIVE_ENCRYPTION_KEY_PRESENT="${LIVE_ENC_PRESENT}" \
++            EXISTING_KEY_POLICY="${{ inputs.existing_encryption_key_policy }}" \
++            CONFIRM_STAGING_WRITE_FREEZE="${{ inputs.confirm_staging_write_freeze }}" \
++            ISOLATED_DATABASE_VERIFIED="true" \
++            node "${RUNNER_TEMP}/harness/cli.js")
++          echo "KEY_GATE_DECISION=$DECISION_JSON"
++          KEY_ACTION=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).action);' "$DECISION_JSON")
++
++          if [ "$KEY_ACTION" = "INITIALIZE_ONCE" ] || [ "$KEY_ACTION" = "ALIGN_ZERO_CREDS_ONCE" ]; then
++            printf '%s' "$STAGING_CREDENTIAL_ENCRYPTION_KEY" | pnpm exec wrangler secret put CREDENTIAL_ENCRYPTION_KEY --env staging
++          elif [ "$KEY_ACTION" = "KEEP_EXISTING_KEY" ]; then
++            echo "Preserving existing staging CREDENTIAL_ENCRYPTION_KEY untouched."
++          else
++            echo "Unexpected key gate action: $KEY_ACTION"
++            exit 1
++          fi
++
++          # Step 4: Deploy exact commit to relaynest-staging & run smoke verification.
 +          DEPLOY_OUT=$(pnpm exec wrangler deploy --env staging 2>&1)
 +          echo "$DEPLOY_OUT"
 +          STAGING_URL=$(echo "$DEPLOY_OUT" | grep -Eo 'https://relaynest-staging\.[^[:space:]]+\.workers\.dev' | head -n 1)
@@ -461,24 +638,35 @@ index 0000000..4e0f250
 +            CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${EPHEM_ADMIN}" "${STAGING_URL}/admin/v1/session" || echo "000")
 +            echo "Session smoke attempt $attempt -> HTTP $CODE"
 +            if [ "$CODE" = "200" ]; then
-+              rm -f "${RUNNER_TEMP}/job_b_admin_active"
-+              invalidate_job_b_admin
++              invalidate_job_b_admin_strict
 +              trap - EXIT
 +              exit 0
 +            fi
 +            sleep 3
 +          done
++          echo "ERROR: Staging /admin/v1/session smoke test failed." >&2
 +          exit 1
 +
-+      - name: Ensure Job B ephemeral admin token is invalidated on failure or cancellation
++      - name: Verify or complete Job B admin token invalidation fail-closed (always)
 +        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
 +        shell: bash
 +        run: |
 +          set -euo pipefail
++          STATE=$(cat "${RUNNER_TEMP}/job_b_admin_state" 2>/dev/null || echo 'UNKNOWN')
++          if [ "$STATE" = "INVALIDATED" ]; then
++            echo "Job B admin token invalidation verified: randomized hash disabled previous token."
++            exit 0
++          fi
 +          LOCK_HASH=$(openssl rand -hex 32)
 +          echo "::add-mask::$LOCK_HASH"
-+          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
-+          rm -f "${RUNNER_TEMP}/job_b_admin_active"
++          if printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
++            printf 'INVALIDATED' > "${RUNNER_TEMP}/job_b_admin_state"
++            echo "Job B fallback admin invalidation succeeded; previous token disabled."
++            exit 0
++          else
++            echo "FAILED: Job B OWNER_ADMIN_TOKEN_HASH invalidation failed. Re-bootstrap OWNER_ADMIN_TOKEN_HASH manually before trusting staging." >&2
++            exit 1
++          fi
 +
 +  job_c_admin_api_tests:
 +    name: Job C — Paced Phase 1B Admin API Verification
@@ -489,7 +677,7 @@ index 0000000..4e0f250
 +      run:
 +        working-directory: backend-runtime/backend
 +    env:
-+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_STAGING_WRITE_API_TOKEN }}
 +      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 +      STAGING_URL: ${{ needs.job_b_deploy_staging.outputs.staging_url }}
 +      ENABLE_ANALYTICS_REFRESH_TEST: ${{ inputs.enable_analytics_refresh_test }}
@@ -508,7 +696,7 @@ index 0000000..4e0f250
 +          path: harness
 +          fetch-depth: 0
 +
-+      - name: Verify runtime & harness commits fail-closed
++      - name: Verify runtime & harness commits fail-closed (strict)
 +        shell: bash
 +        working-directory: ${{ github.workspace }}
 +        run: |
@@ -516,38 +704,37 @@ index 0000000..4e0f250
 +          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
 +          test "$(git -C backend-runtime rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
 +          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
-+          git -C harness fetch --no-tags origin "${EXPECTED_HARNESS_BRANCH}"
-+          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" || true
++          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" "${EXPECTED_HARNESS_BRANCH}"
 +          git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
-+          CHANGED_FILES=$(git -C harness diff --name-only "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
++          git -C harness merge-base --is-ancestor "${EXPECTED_BACKEND_SHA}" "$HARNESS_SHA"
++          test -z "$(git -C harness status --porcelain --untracked-files=all)"
++          CHANGED_RAW=$(git -C harness diff --raw "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
 +          node -e '
-+            const files = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
++            const lines = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
 +            const allowed = (p) =>
 +              p === ".github/workflows/phase1b-staging-verify.yml" ||
-+              p.startsWith("backend/scripts/phase1b-staging/") ||
 +              p === "backend/tests/phase1b-staging-harness.test.ts" ||
-+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md";
-+            const violations = files.filter((f) => !allowed(f));
-+            if (files.length === 0 || violations.length > 0) {
-+              console.error("Disallowed or empty harness diff:", violations);
-+              process.exit(1);
++              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md" ||
++              p === "PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md" ||
++              (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
++            if (lines.length === 0) process.exit(1);
++            for (const line of lines) {
++              const tabIdx = line.indexOf("\t");
++              const mode = line.slice(0, tabIdx).trim().split(/\s+/)[1] || "";
++              const filePath = line.slice(tabIdx + 1).trim();
++              if (mode === "100755" || mode === "120000" || !allowed(filePath)) process.exit(1);
 +            }
-+          ' "$CHANGED_FILES"
++          ' "$CHANGED_RAW"
 +
 +      - name: Setup Node.js and pnpm
 +        uses: actions/setup-node@v4
 +        with:
 +          node-version: '22'
 +
-+      - name: Install exact pnpm (12.22.0) and runtime dependencies
++      - name: Install exact pnpm (12.22.0) and compile verified harness
 +        run: |
 +          npm install -g pnpm@12.22.0
 +          pnpm install --frozen-lockfile
-+
-+      - name: Compile verified harness TypeScript runner
-+        shell: bash
-+        run: |
-+          set -euo pipefail
 +          mkdir -p "${RUNNER_TEMP}/harness"
 +          "${GITHUB_WORKSPACE}/backend-runtime/backend/node_modules/.bin/tsc" \
 +            "${GITHUB_WORKSPACE}"/harness/backend/scripts/phase1b-staging/*.ts \
@@ -566,15 +753,32 @@ index 0000000..4e0f250
 +        shell: bash
 +        run: |
 +          set -euo pipefail
-+          invalidate_admin_token() {
++          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
++          printf 'touched' > "${RUNNER_TEMP}/job_c_admin_state"
++
++          invalidate_admin_strict() {
 +            local lock_hash
 +            lock_hash=$(openssl rand -hex 32)
 +            echo "::add-mask::$lock_hash"
-+            printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging >/dev/null || true
++            if printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
++              printf 'INVALIDATED' > "${RUNNER_TEMP}/job_c_admin_state"
++            else
++              printf 'FAILED' > "${RUNNER_TEMP}/job_c_admin_state"
++              echo "ERROR: ADMIN_TOKEN_INVALIDATION_FAILED in Job C." >&2
++              return 1
++            fi
 +          }
 +
-+          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
-+          trap 'invalidate_admin_token' EXIT
++          on_exit_job_c() {
++            local exit_code=$?
++            if [ "$(cat "${RUNNER_TEMP}/job_c_admin_state" 2>/dev/null || echo '')" != "INVALIDATED" ]; then
++              if ! invalidate_admin_strict; then
++                exit 1
++              fi
++            fi
++            exit "$exit_code"
++          }
++          trap 'on_exit_job_c' EXIT
 +
 +          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
 +          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
@@ -587,14 +791,27 @@ index 0000000..4e0f250
 +          RUNTIME_BACKEND_DIR="${GITHUB_WORKSPACE}/backend-runtime/backend" \
 +            node "${RUNNER_TEMP}/harness/cli.js"
 +
-+      - name: Invalidate Job C ephemeral admin token (always)
++          invalidate_admin_strict
++          trap - EXIT
++
++      - name: Verify or complete Job C admin token invalidation fail-closed (always)
 +        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
 +        shell: bash
 +        run: |
 +          set -euo pipefail
++          if [ "$(cat "${RUNNER_TEMP}/job_c_admin_state" 2>/dev/null || echo '')" = "INVALIDATED" ]; then
++            echo "Job C admin token invalidation verified."
++            exit 0
++          fi
 +          LOCK_HASH=$(openssl rand -hex 32)
 +          echo "::add-mask::$LOCK_HASH"
-+          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++          if printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
++            echo "Job C fallback admin invalidation succeeded."
++            exit 0
++          else
++            echo "FAILED: Job C OWNER_ADMIN_TOKEN_HASH invalidation failed." >&2
++            exit 1
++          fi
 +
 +  job_d_provider_tests:
 +    name: Job D — HTTPS-443 Mock & Disposable Provider Keys Verification
@@ -605,7 +822,7 @@ index 0000000..4e0f250
 +      run:
 +        working-directory: backend-runtime/backend
 +    env:
-+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_STAGING_WRITE_API_TOKEN }}
 +      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 +      STAGING_URL: ${{ needs.job_b_deploy_staging.outputs.staging_url }}
 +      MOCK_BASE_URL: ${{ inputs.mock_provider_base_url }}
@@ -625,7 +842,7 @@ index 0000000..4e0f250
 +          path: harness
 +          fetch-depth: 0
 +
-+      - name: Verify runtime & harness commits fail-closed
++      - name: Verify runtime & harness commits fail-closed (strict)
 +        shell: bash
 +        working-directory: ${{ github.workspace }}
 +        run: |
@@ -633,38 +850,37 @@ index 0000000..4e0f250
 +          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
 +          test "$(git -C backend-runtime rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
 +          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
-+          git -C harness fetch --no-tags origin "${EXPECTED_HARNESS_BRANCH}"
-+          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" || true
++          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" "${EXPECTED_HARNESS_BRANCH}"
 +          git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
-+          CHANGED_FILES=$(git -C harness diff --name-only "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
++          git -C harness merge-base --is-ancestor "${EXPECTED_BACKEND_SHA}" "$HARNESS_SHA"
++          test -z "$(git -C harness status --porcelain --untracked-files=all)"
++          CHANGED_RAW=$(git -C harness diff --raw "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
 +          node -e '
-+            const files = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
++            const lines = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
 +            const allowed = (p) =>
 +              p === ".github/workflows/phase1b-staging-verify.yml" ||
-+              p.startsWith("backend/scripts/phase1b-staging/") ||
 +              p === "backend/tests/phase1b-staging-harness.test.ts" ||
-+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md";
-+            const violations = files.filter((f) => !allowed(f));
-+            if (files.length === 0 || violations.length > 0) {
-+              console.error("Disallowed or empty harness diff:", violations);
-+              process.exit(1);
++              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md" ||
++              p === "PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md" ||
++              (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
++            if (lines.length === 0) process.exit(1);
++            for (const line of lines) {
++              const tabIdx = line.indexOf("\t");
++              const mode = line.slice(0, tabIdx).trim().split(/\s+/)[1] || "";
++              const filePath = line.slice(tabIdx + 1).trim();
++              if (mode === "100755" || mode === "120000" || !allowed(filePath)) process.exit(1);
 +            }
-+          ' "$CHANGED_FILES"
++          ' "$CHANGED_RAW"
 +
 +      - name: Setup Node.js and pnpm
 +        uses: actions/setup-node@v4
 +        with:
 +          node-version: '22'
 +
-+      - name: Install exact pnpm (12.22.0) and runtime dependencies
++      - name: Install exact pnpm (12.22.0) and compile verified harness
 +        run: |
 +          npm install -g pnpm@12.22.0
 +          pnpm install --frozen-lockfile
-+
-+      - name: Compile verified harness TypeScript runner
-+        shell: bash
-+        run: |
-+          set -euo pipefail
 +          mkdir -p "${RUNNER_TEMP}/harness"
 +          "${GITHUB_WORKSPACE}/backend-runtime/backend/node_modules/.bin/tsc" \
 +            "${GITHUB_WORKSPACE}"/harness/backend/scripts/phase1b-staging/*.ts \
@@ -688,15 +904,32 @@ index 0000000..4e0f250
 +          DISPOSABLE_CEREBRAS_KEY: ${{ secrets.STAGING_TEST_CEREBRAS_KEY }}
 +        run: |
 +          set -euo pipefail
-+          invalidate_admin_token() {
++          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
++          printf 'touched' > "${RUNNER_TEMP}/job_d_admin_state"
++
++          invalidate_admin_strict() {
 +            local lock_hash
 +            lock_hash=$(openssl rand -hex 32)
 +            echo "::add-mask::$lock_hash"
-+            printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging >/dev/null || true
++            if printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
++              printf 'INVALIDATED' > "${RUNNER_TEMP}/job_d_admin_state"
++            else
++              printf 'FAILED' > "${RUNNER_TEMP}/job_d_admin_state"
++              echo "ERROR: ADMIN_TOKEN_INVALIDATION_FAILED in Job D." >&2
++              return 1
++            fi
 +          }
 +
-+          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
-+          trap 'invalidate_admin_token' EXIT
++          on_exit_job_d() {
++            local exit_code=$?
++            if [ "$(cat "${RUNNER_TEMP}/job_d_admin_state" 2>/dev/null || echo '')" != "INVALIDATED" ]; then
++              if ! invalidate_admin_strict; then
++                exit 1
++              fi
++            fi
++            exit "$exit_code"
++          }
++          trap 'on_exit_job_d' EXIT
 +
 +          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
 +          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
@@ -709,28 +942,45 @@ index 0000000..4e0f250
 +          RUNTIME_BACKEND_DIR="${GITHUB_WORKSPACE}/backend-runtime/backend" \
 +            node "${RUNNER_TEMP}/harness/cli.js"
 +
-+      - name: Invalidate Job D ephemeral admin token (always)
++          invalidate_admin_strict
++          trap - EXIT
++
++      - name: Verify or complete Job D admin token invalidation fail-closed (always)
 +        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
 +        shell: bash
 +        run: |
 +          set -euo pipefail
++          if [ "$(cat "${RUNNER_TEMP}/job_d_admin_state" 2>/dev/null || echo '')" = "INVALIDATED" ]; then
++            echo "Job D admin token invalidation verified."
++            exit 0
++          fi
 +          LOCK_HASH=$(openssl rand -hex 32)
 +          echo "::add-mask::$LOCK_HASH"
-+          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++          if printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
++            echo "Job D fallback admin invalidation succeeded."
++            exit 0
++          else
++            echo "FAILED: Job D OWNER_ADMIN_TOKEN_HASH invalidation failed." >&2
++            exit 1
++          fi
 +
 +  job_e_d1_budget_tests:
-+    name: Job E — Bounded D1 Write Budget Guard Verification
++    name: Job E — Bounded D1 Write Budget Guard Verification (Isolated Staging D1 Required)
 +    needs: [job_a_read_only_preflight, job_b_deploy_staging, job_d_provider_tests]
++    if: >-
++      inputs.confirm_isolated_staging_d1 == true &&
++      inputs.confirm_staging_write_freeze == 'YES_STAGING_EXCLUSIVE_FREEZE'
 +    runs-on: ubuntu-latest
 +    environment: staging
 +    defaults:
 +      run:
 +        working-directory: backend-runtime/backend
 +    env:
-+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_STAGING_WRITE_API_TOKEN }}
 +      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 +      STAGING_URL: ${{ needs.job_b_deploy_staging.outputs.staging_url }}
 +      MOCK_BASE_URL: ${{ inputs.mock_provider_base_url }}
++      ISOLATED_STAGING_CONFIRMED: ${{ inputs.confirm_isolated_staging_d1 }}
 +
 +    steps:
 +      - name: Checkout immutable backend runtime baseline (05890f7f)
@@ -746,7 +996,7 @@ index 0000000..4e0f250
 +          path: harness
 +          fetch-depth: 0
 +
-+      - name: Verify runtime & harness commits fail-closed
++      - name: Verify runtime & harness commits fail-closed (strict)
 +        shell: bash
 +        working-directory: ${{ github.workspace }}
 +        run: |
@@ -754,38 +1004,37 @@ index 0000000..4e0f250
 +          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
 +          test "$(git -C backend-runtime rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
 +          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
-+          git -C harness fetch --no-tags origin "${EXPECTED_HARNESS_BRANCH}"
-+          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" || true
++          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" "${EXPECTED_HARNESS_BRANCH}"
 +          git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
-+          CHANGED_FILES=$(git -C harness diff --name-only "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
++          git -C harness merge-base --is-ancestor "${EXPECTED_BACKEND_SHA}" "$HARNESS_SHA"
++          test -z "$(git -C harness status --porcelain --untracked-files=all)"
++          CHANGED_RAW=$(git -C harness diff --raw "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
 +          node -e '
-+            const files = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
++            const lines = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
 +            const allowed = (p) =>
 +              p === ".github/workflows/phase1b-staging-verify.yml" ||
-+              p.startsWith("backend/scripts/phase1b-staging/") ||
 +              p === "backend/tests/phase1b-staging-harness.test.ts" ||
-+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md";
-+            const violations = files.filter((f) => !allowed(f));
-+            if (files.length === 0 || violations.length > 0) {
-+              console.error("Disallowed or empty harness diff:", violations);
-+              process.exit(1);
++              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md" ||
++              p === "PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md" ||
++              (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
++            if (lines.length === 0) process.exit(1);
++            for (const line of lines) {
++              const tabIdx = line.indexOf("\t");
++              const mode = line.slice(0, tabIdx).trim().split(/\s+/)[1] || "";
++              const filePath = line.slice(tabIdx + 1).trim();
++              if (mode === "100755" || mode === "120000" || !allowed(filePath)) process.exit(1);
 +            }
-+          ' "$CHANGED_FILES"
++          ' "$CHANGED_RAW"
 +
 +      - name: Setup Node.js and pnpm
 +        uses: actions/setup-node@v4
 +        with:
 +          node-version: '22'
 +
-+      - name: Install exact pnpm (12.22.0) and runtime dependencies
++      - name: Install exact pnpm (12.22.0) and compile verified harness
 +        run: |
 +          npm install -g pnpm@12.22.0
 +          pnpm install --frozen-lockfile
-+
-+      - name: Compile verified harness TypeScript runner
-+        shell: bash
-+        run: |
-+          set -euo pipefail
 +          mkdir -p "${RUNNER_TEMP}/harness"
 +          "${GITHUB_WORKSPACE}/backend-runtime/backend/node_modules/.bin/tsc" \
 +            "${GITHUB_WORKSPACE}"/harness/backend/scripts/phase1b-staging/*.ts \
@@ -804,15 +1053,32 @@ index 0000000..4e0f250
 +        shell: bash
 +        run: |
 +          set -euo pipefail
-+          invalidate_admin_token() {
++          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
++          printf 'touched' > "${RUNNER_TEMP}/job_e_admin_state"
++
++          invalidate_admin_strict() {
 +            local lock_hash
 +            lock_hash=$(openssl rand -hex 32)
 +            echo "::add-mask::$lock_hash"
-+            printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging >/dev/null || true
++            if printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
++              printf 'INVALIDATED' > "${RUNNER_TEMP}/job_e_admin_state"
++            else
++              printf 'FAILED' > "${RUNNER_TEMP}/job_e_admin_state"
++              echo "ERROR: ADMIN_TOKEN_INVALIDATION_FAILED in Job E." >&2
++              return 1
++            fi
 +          }
 +
-+          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
-+          trap 'invalidate_admin_token' EXIT
++          on_exit_job_e() {
++            local exit_code=$?
++            if [ "$(cat "${RUNNER_TEMP}/job_e_admin_state" 2>/dev/null || echo '')" != "INVALIDATED" ]; then
++              if ! invalidate_admin_strict; then
++                exit 1
++              fi
++            fi
++            exit "$exit_code"
++          }
++          trap 'on_exit_job_e' EXIT
 +
 +          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
 +          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
@@ -825,14 +1091,27 @@ index 0000000..4e0f250
 +          RUNTIME_BACKEND_DIR="${GITHUB_WORKSPACE}/backend-runtime/backend" \
 +            node "${RUNNER_TEMP}/harness/cli.js"
 +
-+      - name: Invalidate Job E ephemeral admin token (always)
++          invalidate_admin_strict
++          trap - EXIT
++
++      - name: Verify or complete Job E admin token invalidation fail-closed (always)
 +        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
 +        shell: bash
 +        run: |
 +          set -euo pipefail
++          if [ "$(cat "${RUNNER_TEMP}/job_e_admin_state" 2>/dev/null || echo '')" = "INVALIDATED" ]; then
++            echo "Job E admin token invalidation verified."
++            exit 0
++          fi
 +          LOCK_HASH=$(openssl rand -hex 32)
 +          echo "::add-mask::$LOCK_HASH"
-+          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++          if printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
++            echo "Job E fallback admin invalidation succeeded."
++            exit 0
++          else
++            echo "FAILED: Job E OWNER_ADMIN_TOKEN_HASH invalidation failed." >&2
++            exit 1
++          fi
 +
 +  job_f_post_run_lockdown:
 +    name: Job F — Post-Run Admin Token Lockdown & D1 Parity Audit
@@ -854,7 +1133,7 @@ index 0000000..4e0f250
 +      run:
 +        working-directory: backend-runtime/backend
 +    env:
-+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_STAGING_WRITE_API_TOKEN }}
 +      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 +      BASELINE_COUNTS_JSON: ${{ needs.job_a_read_only_preflight.outputs.baseline_counts_json }}
 +      BASELINE_SETTINGS_JSON: ${{ needs.job_a_read_only_preflight.outputs.baseline_settings_json }}
@@ -876,16 +1155,31 @@ index 0000000..4e0f250
 +          npm install -g pnpm@12.22.0
 +          pnpm install --frozen-lockfile
 +
-+      - name: Finalize ephemeral admin token invalidation & audit D1 baseline parity (CREDENTIAL_ENCRYPTION_KEY untouched)
++      - name: Scramble OWNER_ADMIN_TOKEN_HASH fail-closed & audit D1 parity (encryption key untouched)
 +        shell: bash
 +        run: |
 +          set -euo pipefail
 +          # Only OWNER_ADMIN_TOKEN_HASH is scrambled here; CREDENTIAL_ENCRYPTION_KEY is NEVER rotated in Job F.
++          # Randomizing OWNER_ADMIN_TOKEN_HASH disables any previous staging owner admin token until manually re-bootstrapped.
 +          LOCK_HASH=$(openssl rand -hex 32)
 +          echo "::add-mask::$LOCK_HASH"
-+          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++          if ! printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
++            echo "FAILED: Job F OWNER_ADMIN_TOKEN_HASH invalidation failed. Re-bootstrap OWNER_ADMIN_TOKEN_HASH manually immediately." >&2
++            exit 1
++          fi
++          echo "OWNER_ADMIN_TOKEN_HASH randomized cleanly (previous owner/CI staging admin tokens disabled; manual re-bootstrap required for interactive owner access)."
 +
-+          echo "=== POST-RUN D1 CLEANLINESS CHECK ==="
++          echo "=== POST-RUN INCOMPLETE JOURNAL & D1 CLEANLINESS CHECK ==="
++          INCOMPLETE_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
++            --command "SELECT id, resource_id, created_at FROM audit_events WHERE resource_type = 'staging_verify_run' AND action = 'staging.verify.in_progress';")
++          node -e '
++            const rows = JSON.parse(process.argv[1] || "[]")?.[0]?.results || [];
++            if (rows.length > 0) {
++              console.error("INCOMPLETE STAGING RUNS STILL IN PROGRESS (run owner-authorized Job G recovery):", JSON.stringify(rows));
++              process.exit(1);
++            }
++          ' "$INCOMPLETE_JSON"
++
 +          COUNTS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
 +            --command "SELECT
 +              (SELECT COUNT(*) FROM providers) AS providers,
@@ -942,17 +1236,362 @@ index 0000000..4e0f250
 +            }
 +            console.log("POST-RUN CLEANLINESS & SETTINGS PARITY PASSED.");
 +          ' "$CURRENT_SETTINGS_JSON" "$COUNTS_JSON"
++
++  job_g_recovery_cleanup:
++    name: Job G — Owner-Authorized Abrupt Cancellation Evidence & Exact ID Recovery
++    needs: [job_a_read_only_preflight]
++    if: >-
++      needs.job_a_read_only_preflight.outputs.preflight_ok == 'true' &&
++      needs.job_a_read_only_preflight.outputs.harness_verified == 'true' &&
++      inputs.mode == 'recovery_cleanup' &&
++      inputs.confirm_recovery_cleanup == 'CONFIRM_RECOVERY_CLEANUP_ONLY' &&
++      inputs.recovery_run_id != ''
++    runs-on: ubuntu-latest
++    environment: staging
++    defaults:
++      run:
++        working-directory: backend-runtime/backend
++    env:
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_STAGING_WRITE_API_TOKEN }}
++      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
++      RECOVERY_RUN_ID: ${{ inputs.recovery_run_id }}
++      OWNER_AUTHORIZED_RECOVERY: ${{ inputs.confirm_recovery_cleanup }}
++
++    steps:
++      - name: Checkout immutable backend runtime baseline (05890f7f)
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_backend_sha }}
++          path: backend-runtime
++
++      - name: Checkout pinned verification harness commit
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_harness_sha }}
++          path: harness
++          fetch-depth: 0
++
++      - name: Verify runtime & harness commits fail-closed (strict)
++        shell: bash
++        working-directory: ${{ github.workspace }}
++        run: |
++          set -euo pipefail
++          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
++          test "$(git -C backend-runtime rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
++          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
++          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" "${EXPECTED_HARNESS_BRANCH}"
++          git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
++          git -C harness merge-base --is-ancestor "${EXPECTED_BACKEND_SHA}" "$HARNESS_SHA"
++          test -z "$(git -C harness status --porcelain --untracked-files=all)"
++
++      - name: Setup Node.js and pnpm
++        uses: actions/setup-node@v4
++        with:
++          node-version: '22'
++
++      - name: Install exact pnpm (12.22.0) and compile verified harness
++        run: |
++          npm install -g pnpm@12.22.0
++          pnpm install --frozen-lockfile
++          mkdir -p "${RUNNER_TEMP}/harness"
++          "${GITHUB_WORKSPACE}/backend-runtime/backend/node_modules/.bin/tsc" \
++            "${GITHUB_WORKSPACE}"/harness/backend/scripts/phase1b-staging/*.ts \
++            --outDir "${RUNNER_TEMP}/harness" \
++            --rootDir "${GITHUB_WORKSPACE}/harness/backend/scripts/phase1b-staging" \
++            --module commonjs \
++            --moduleResolution node \
++            --target ES2022 \
++            --strict \
++            --noUncheckedIndexedAccess \
++            --esModuleInterop \
++            --skipLibCheck
++          printf '{"type":"commonjs"}\n' > "${RUNNER_TEMP}/harness/package.json"
++
++      - name: Preserve recovery evidence & recover exact recorded IDs for interrupted runId (encryption key untouched)
++        shell: bash
++        run: |
++          set -euo pipefail
++          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
++          printf 'touched' > "${RUNNER_TEMP}/job_g_admin_state"
++
++          invalidate_admin_strict() {
++            local lock_hash
++            lock_hash=$(openssl rand -hex 32)
++            echo "::add-mask::$lock_hash"
++            if printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
++              printf 'INVALIDATED' > "${RUNNER_TEMP}/job_g_admin_state"
++            else
++              printf 'FAILED' > "${RUNNER_TEMP}/job_g_admin_state"
++              echo "ERROR: ADMIN_TOKEN_INVALIDATION_FAILED in Job G." >&2
++              return 1
++            fi
++          }
++
++          on_exit_job_g() {
++            local exit_code=$?
++            if [ "$(cat "${RUNNER_TEMP}/job_g_admin_state" 2>/dev/null || echo '')" != "INVALIDATED" ]; then
++              if ! invalidate_admin_strict; then
++                exit 1
++              fi
++            fi
++            exit "$exit_code"
++          }
++          trap 'on_exit_job_g' EXIT
++
++          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
++          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
++          echo "::add-mask::$EPHEM_ADMIN"
++          echo "::add-mask::$EPHEM_HASH"
++          printf '%s' "$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++
++          # Lookup staging Worker URL safely without modifying Worker code
++          WORKER_SUBDOMAIN=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
++            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/subdomain" | node -e '
++              const r = JSON.parse(require("fs").readFileSync(0, "utf8"));
++              if (!r.success || !r.result?.subdomain) process.exit(1);
++              process.stdout.write(r.result.subdomain);
++            ')
++          STAGING_URL="https://${EXPECTED_WORKER_NAME}.${WORKER_SUBDOMAIN}.workers.dev"
++
++          STAGING_HARNESS_JOB=recover \
++          STAGING_URL="$STAGING_URL" \
++          EPHEM_ADMIN="$EPHEM_ADMIN" \
++          RECOVERY_EVIDENCE_PATH="${RUNNER_TEMP}/recovery-evidence-${RECOVERY_RUN_ID}.json" \
++          RUNTIME_BACKEND_DIR="${GITHUB_WORKSPACE}/backend-runtime/backend" \
++            node "${RUNNER_TEMP}/harness/cli.js"
++
++          invalidate_admin_strict
++          trap - EXIT
++
++      - name: Upload preserved recovery evidence artifact before completion
++        if: always()
++        uses: actions/upload-artifact@v4
++        with:
++          name: phase1b-recovery-evidence-${{ inputs.recovery_run_id }}
++          path: ${{ runner.temp }}/recovery-evidence-${{ inputs.recovery_run_id }}.json
++          if-no-files-found: ignore
++          retention-days: 30
++
++      - name: Verify or complete Job G admin token invalidation fail-closed (always)
++        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
++        shell: bash
++        run: |
++          set -euo pipefail
++          if [ "$(cat "${RUNNER_TEMP}/job_g_admin_state" 2>/dev/null || echo '')" = "INVALIDATED" ]; then
++            echo "Job G admin token invalidation verified."
++            exit 0
++          fi
++          LOCK_HASH=$(openssl rand -hex 32)
++          echo "::add-mask::$LOCK_HASH"
++          if printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
++            echo "Job G fallback admin invalidation succeeded."
++            exit 0
++          else
++            echo "FAILED: Job G OWNER_ADMIN_TOKEN_HASH invalidation failed." >&2
++            exit 1
++          fi
+diff --git a/PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md b/PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md
+new file mode 100644
+index 0000000..ac97ffd
+--- /dev/null
++++ b/PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md
+@@ -0,0 +1,184 @@
++# Phase 1B Staging Workflow — Safety Corrections & Verification Harness Implementation Report
++
++- **Project:** RelayNest
++- **Repository:** `HAVENORA1/RelayNest`
++- **Task:** Phase 1B Staging Workflow — Safety Corrections & Verification Harness Implementation
++- **Date:** 2026-12-11
++- **Status:** Local implementation & local verification COMPLETE — Awaiting owner review (NOT pushed, NOT deployed, NO GitHub Actions executed, NO Cloudflare staging mutations).
++
++---
++
++## Part 1 — Owner Guide: Creating GitHub Environment `staging`
++
++Before approving future Job A or Jobs B–F runs, the repository owner (`HAVENORA1`) should create the protected GitHub Environment in the repository UI as follows (verified via GitHub API that `environments` currently has `total_count: 0`):
++
++1. Open **`https://github.com/HAVENORA1/RelayNest/settings/environments`**.
++2. Click **New environment**.
++3. Enter exact name: **`staging`** and click **Configure environment**.
++4. Under **Deployment protection rules**:
++   - Check **Required reviewers**.
++   - Add **`HAVENORA1`** (`<= 6` reviewers) so every run of Jobs B–F pauses for explicit manual approval from `HAVENORA1`.
++   - Leave **Prevent self-review** unchecked (since `HAVENORA1` is the sole repository owner).
++5. Under **Deployment branches and tags**:
++   - Optionally restrict deployments to selected branches and add **`main`** and **`verify/phase-1b-staging-harness`** (or keep default protected/selected rule matching your manual dispatch branch).
++6. Click **Save protection rules**.
++7. **Do NOT add any Cloudflare or provider secrets yet** (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `STAGING_CREDENTIAL_ENCRYPTION_KEY`, or `STAGING_TEST_*`) until authorized for live staging setup. Notice `.github/workflows/phase1b-staging-verify.yml` enforces `environment: staging` on **Jobs B, C, D, E, and F**.
++
++---
++
++## 1. Branch and Commit Details
++
++| Item | Value |
++| :--- | :--- |
++| **Verification Branch** | `verify/phase-1b-staging-harness` (local branch only; NOT pushed) |
++| **Immutable Base (`main`)** | `05890f7f34627d567445b689896aa5eb5e1e4243` |
++| **Pinned Harness Code Commit SHA** | `4f97acb3dc9ae6eb330b4f9401304dc64a2474e6` |
++| **Remote Push Status** | Not pushed to `origin` |
++| **Merge Status** | Not merged into `main` |
++
++Files added in harness code commit `4f97acb3dc9ae6eb330b4f9401304dc64a2474e6`:
++- `.github/workflows/phase1b-staging-verify.yml`
++- `backend/scripts/phase1b-staging/cli.ts`
++- `backend/scripts/phase1b-staging/common.ts`
++- `backend/scripts/phase1b-staging/job-c-admin.ts`
++- `backend/scripts/phase1b-staging/job-d-provider.ts`
++- `backend/scripts/phase1b-staging/job-e-d1-budget.ts`
++- `backend/tests/phase1b-staging-harness.test.ts`
++
++Document added after recording `4f97acb3dc9ae6eb330b4f9401304dc64a2474e6`:
++- `PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md`
++
++---
++
++## 2. Workflow Safety Corrections (`.github/workflows/phase1b-staging-verify.yml`)
++
++All critical safety issues identified in `PHASE_1B_STAGING_WORKFLOW_DESIGN_REVIEW.md` have been corrected:
++
++1. **Dual Checkout & Exact SHA Pinning (Part 3D):**
++   - Runtime deployment and `wrangler` execution always check out `HAVENORA1/RelayNest` into `./backend-runtime` strictly pinned to `05890f7f34627d567445b689896aa5eb5e1e4243` (`inputs.approved_backend_sha`), verified fail-closed in Jobs A, B, C, D, E, and F.
++   - Verification scripts are checked out separately into `./harness` from `inputs.approved_harness_sha`, requiring an exact 40-char lowercase hex SHA in `full_staging_verify` mode (and whenever supplied in `read_only_preflight`).
++   - Before compiling or running harness scripts with Cloudflare credentials, Jobs A, C, D, and E verify:
++     - `git -C harness rev-parse HEAD == inputs.approved_harness_sha`
++     - `git -C harness merge-base --is-ancestor "$HARNESS_SHA" origin/verify/phase-1b-staging-harness`
++     - `git -C harness diff --name-only 05890f7f34627d567445b689896aa5eb5e1e4243..$HARNESS_SHA` touches ONLY allowlisted harness paths (`.github/workflows/phase1b-staging-verify.yml`, `backend/scripts/phase1b-staging/**`, `backend/tests/phase1b-staging-harness.test.ts`, `PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md`).
++2. **Pre-Flight Gate Before Any Mutation (Part 6):**
++   - Trigger remains `workflow_dispatch` only with `read_only_preflight` and `PREVIEW_ONLY` as defaults.
++   - `full_staging_verify` requires `confirm_staging_deploy == 'CONFIRM_STAGING_ONLY'`, `preflight_ok == 'true'`, `migrations_clean == 'true'`, `harness_verified == 'true'`, and GitHub `environment: staging` manual reviewer approval.
++   - Job B also validates that `mock_provider_base_url` starts with `https://` before touching any secret or deploying.
++3. **Zero Production Risk & Isolated Workflow:**
++   - `--env staging` and staging resource constants (`relaynest-staging`, `relaynest-db-staging` / `fa9d6e73-3dd8-401d-84df-969e2a84912e`, KV `da6b62e6f1d946bd95a5526730ad1541`) are strictly asserted.
++   - `.github/workflows/staging-verify.yml` remains completely untouched.
++
++---
++
++## 3. Encryption Key Lifecycle (Part 3A)
++
++- `CREDENTIAL_ENCRYPTION_KEY` is **never rotated** between Jobs B, C, D, E, and F.
++- Job A exports `existing_credentials_count` (`SELECT COUNT(*) FROM credentials`) and `encryption_key_present` (checking secret names only via Cloudflare API).
++- Job B enforces fail-closed pre-checks before touching `CREDENTIAL_ENCRYPTION_KEY`:
++  - If `existing_credentials_count != "0"`, Job B **STOPS (`exit 1`)** — existing staging credentials are never put at risk of decryption failure or silent overwrite without verified compatibility and data state.
++  - When `existing_credentials_count == "0"`, Job B validates `secrets.STAGING_CREDENTIAL_ENCRYPTION_KEY` (non-empty and decodes from base64 to exact 32 bytes for AES-256-GCM, masked with `::add-mask::`) and applies that single lifecycle key **once** to `CREDENTIAL_ENCRYPTION_KEY` on `--env staging`.
++- **Jobs C, D, E, and F never read or modify `CREDENTIAL_ENCRYPTION_KEY`** (Job F explicitly scrambles only `OWNER_ADMIN_TOKEN_HASH`).
++
++---
++
++## 4. Admin Token Cleanup Lifecycle (Part 3B)
++
++- Each active job (`job_b_deploy_staging`, `job_c_admin_api_tests`, `job_d_provider_tests`, `job_e_d1_budget_tests`) generates its own runner-local `EPHEM_ADMIN` (`rna_<48 hex>`) and `EPHEM_HASH` (`sha256`), masks both with `::add-mask::`, and never exports `EPHEM_ADMIN` via job outputs.
++- **Defense-in-depth cleanup regardless of failure or cancellation:**
++  1. `ADMIN_HASH_TOUCHED=true` is written to `$GITHUB_ENV` **before** calling `wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging`.
++  2. Each step registers a bash `trap 'invalidate_admin_token' EXIT` scrambling `OWNER_ADMIN_TOKEN_HASH` with a fresh unprinted random 64-hex hash.
++  3. Each job (`B`, `C`, `D`, `E`) includes a dedicated `if: always() && env.ADMIN_HASH_TOUCHED == 'true'` step that scrambles `OWNER_ADMIN_TOKEN_HASH` again if secret update succeeded before deploy failed, deploy succeeded before smoke test failed, Job C/D/E failed, or the job was cancelled.
++  4. `job_f_post_run_lockdown` uses `if: always() && needs.job_a_read_only_preflight.outputs.preflight_ok == 'true' && inputs.mode == 'full_staging_verify' && inputs.confirm_staging_deploy == 'CONFIRM_STAGING_ONLY' && needs.job_b_deploy_staging.result != 'skipped'`, so even if Job B failed or the workflow was cancelled mid-run, Job F scrambles `OWNER_ADMIN_TOKEN_HASH` (never `CREDENTIAL_ENCRYPTION_KEY`) and audits D1 parity.
++
++---
++
++## 5. Job A Fail-Closed Verification (Part 3C)
++
++Every fail-open pattern was removed from `job_a_read_only_preflight`:
++- **Cloudflare account identity:** `curl -sf` + Node check verifying `res.success` and `res.result.id == CLOUDFLARE_ACCOUNT_ID`.
++- **Staging D1 database:** `curl -sf` verifying `uuid == fa9d6e73-3dd8-401d-84df-969e2a84912e` and `name == relaynest-db-staging`.
++- **Staging KV namespace:** Paginated `curl -sf` across all pages verifying `EXPECTED_KV_ID == da6b62e6f1d946bd95a5526730ad1541`.
++- **Worker deployments inspection:** `pnpm exec wrangler deployments list --env staging` runs **without `|| true`** — any inspection failure fails Job A.
++- **Worker secret-names inspection:** `curl -sf` to `/workers/scripts/relaynest-staging/secrets` runs **without `|| echo '{"result":[]}'`**; prints secret names/types only and exports `encryption_key_present`.
++- **Migrations cleanliness gate:** `wrangler d1 migrations list` fails on `Migrations to be applied` or missing `No migrations to be applied`, AND direct SQL inspection of `d1_migrations` confirms exact match with `['0001_init.sql', '0002_seed_defaults.sql', '0003_circuit_window.sql', '0004_d1_write_budget.sql']`. Only then is `migrations_clean=true` exported, blocking Job B otherwise.
++
++---
++
++## 6. Job C / D / E Script Inventory (Part 4)
++
++All scripts live in `backend/scripts/phase1b-staging/` and compile standalone via `backend-runtime/backend/node_modules/.bin/tsc` (`--module commonjs --moduleResolution node --target ES2022 --strict --noUncheckedIndexedAccess`) with zero edits to `package.json`, `pnpm-lock.yaml`, or `tsconfig.json`:
++
++| File | Responsibility |
++| :--- | :--- |
++| `backend/scripts/phase1b-staging/cli.ts` | Entrypoint reading runner env vars (`STAGING_HARNESS_JOB=c|d|e`), constructing `PacedAdminClient` + `createWranglerD1Executor` (`RUNTIME_BACKEND_DIR`), masking secrets on error logs (`redactSecrets`), setting exit code `1` on failure. |
++| `backend/scripts/phase1b-staging/common.ts` | `PacedAdminClient` (`2200ms` min pacing, bounded `429` retry-after backoff), `createWranglerD1Executor` (async `node:child_process` `execFile` + CF D1 UUID verification), `redactSecrets`, `assertSafeId`, `assertSafeUtcDate`, `deleteRowsByExactIds`, `CleanupTracker` (settings/routing/budget snapshotting, `10`-field `RoutingUpdateSchema` filtering, ID-scoped discovery & error-collecting `cleanupAll()`), and `verifyLiveStagingPreflightGate`. |
++| `backend/scripts/phase1b-staging/job-c-admin.ts` | Executes `/health`, optional temporary `security.provider_host_allowlist` extension (restored in `finally`), `GET /admin/v1/usage/summary?since=` across all 4 `group_by` modes, `GET /admin/v1/requests` filters + `422` + cursor pagination, composite `(created_at, id)` tie pagination on `/usage/events` and `/audit` + `422` malformed cursor, `PATCH /admin/v1/keys/:id` + revoked key `409`, `last_failure_at` + `POST /admin/v1/providers/:id/reset-health`, non-mutating `generic_http` `/test`, and `GET /admin/v1/hosting` (`worker_subrequests_daily`), all inside `try/finally -> cleanupAll()`. |
++| `backend/scripts/phase1b-staging/job-d-provider.ts` | Enforces HTTPS port-443 `mockBaseUrl`, snapshots & temporarily extends `security.provider_host_allowlist` and routing policy, exercises mock `/s/401`, `/s/403-json`, `/s/403-waf`, `/s/429` (`Retry-After: 45`), `/s/503`, `/s/timeout`, `https://nonexistent-p1b-probe.invalid` (`network_error`), circuit breaker open + P2 fallback + reset + SSE stream, plus optional disposable keys (`STAGING_TEST_*`) skipping absent keys explicitly, inside `try/finally -> cleanupAll()`. |
++| `backend/scripts/phase1b-staging/job-e-d1-budget.ts` | Enforces HTTPS port-443 `mockBaseUrl`, aborts fail-closed if today's `observed_writes >= 50000`, snapshots `settings`, `routing`, and exact today `d1_write_budget_daily` row, temporarily enables guard with `plan.d1.rows_written_per_day = 200`, tests `E1` single-attempt reservation/reconcile, `E2` multi-attempt accounting, `E3` SSE upgrade & async `waitUntil`-aware reconcile poll + heartbeat lease SQL probe, `E4` expired-vs-active recovery on synthetic date `1999-12-10`, and `E5` `99.5%` hard-stop (`observed_writes = 199`) -> HTTP `503` + `Retry-After` + zero post-stop D1 writes, inside `try/finally -> cleanupAll()`. |
++| `backend/tests/phase1b-staging-harness.test.ts` | Local Vitest regression suite testing safety guards, preflight gate, secret redaction, fail-loud cleanup errors, Job C full run + zero row leak, Job D HTTPS-443 validation + mock matrix + mid-run abort cleanup + exact restore, and Job E quota pre-check + full budget matrix + exact restore against real `createApp()` and `SqliteD1Database`. |
++
++---
++
++## 7. Script Test Results (Local Tests Only)
++
++Executed in `/projects/relaynest-backend/backend` **after final code and test edits** (`NODE_ENV`/local Vitest + TypeScript CLI only; **zero** live Cloudflare / Staging / GitHub Actions executions):
++
++| Check | Exact Command | Result |
++| :--- | :--- | :--- |
++| **Standalone Workflow Harness Compile** | `./node_modules/.bin/tsc scripts/phase1b-staging/*.ts --outDir "$SCRATCH" --rootDir scripts/phase1b-staging --module commonjs --moduleResolution node --target ES2022 --strict --noUncheckedIndexedAccess --esModuleInterop --skipLibCheck` | **PASS** (0 errors; emitted `cli.js`, `common.js`, `job-c-admin.js`, `job-d-provider.js`, `job-e-d1-budget.js`) |
++| **Backend & Test TypeScript Typecheck** | `pnpm typecheck` (`tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit`) | **PASS** (0 errors) |
++| **Full Backend Unit & Harness Suite** | `pnpm test` (`vitest run`) | **PASS** (**11/11** test files, **61/61** tests passed — **53** existing backend tests + **8** new tests in `tests/phase1b-staging-harness.test.ts`; 0 skipped, 0 failed) |
++| **Workerd / Live Staging Runs** | Not executed | **NOT RUN** (prohibited locally/per task scope) |
++
++Integration testing against `createApp()` also caught and resolved three real defects before completion:
++1. `CleanupTracker.trackRoutingSnapshot()` now extracts only the exact 10 fields accepted by strict `RoutingUpdateSchema` (omitting `id`, `retry_policy`, `updated_at`), eliminating `HTTP 422` during routing restore.
++2. `job-e-d1-budget.ts` polls briefly (`8 x 250ms`) for `d1_write_reservations.status = 'reconciled'` after SSE `[DONE]`, preventing false negatives when `ctx.waitUntil()` finalizes asynchronously right after stream close.
++3. `job-e-d1-budget.ts` enforces port `443` consistency on `mockBaseUrl`, and `job-c-admin.ts` temporarily extends `security.provider_host_allowlist` when non-empty on staging and restores it on cleanup.
++
++---
++
++## 8. D1 Cleanup Safety Review (Part 5 & Cleanup Design)
++
++- **Zero Broad Deletes:** `deleteRowsByExactIds()` strictly checks `ALLOWED_DELETE_TABLES` (`providers`, `credentials`, `fallback_groups`, `models`, `gateway_clients`, `gateway_requests`, `usage_events`, `alert_events`, `audit_events`, `hosting_metrics`, `d1_write_reservations`), validates every ID against `SAFE_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/`, rejects wildcards/SQL metacharacters, and deletes in FK-safe order (`models -> credentials -> groups -> providers -> gateway_clients -> usage_events -> gateway_requests -> alert_events -> audit_events -> hosting_metrics -> d1_write_reservations`) in chunks of 50.
++- **Usage Daily Composite Key Scoping:** `usage_daily` rows are tracked by exact `(date, provider_id, credential_id)` tuples (including synthetic `1999-12-01` / `1999-12-10` dates and discovered events generated during gateway tests).
++- **Synthetic D1 Budget Protection:**
++  - Pre-check aborts fail-closed if today's `observed_writes >= 50,000`.
++  - Temporary `plan.d1.rows_written_per_day` is lowered synthetically to `200` so real 100k account write quota can never be exhausted.
++  - `trackSyntheticBudgetDate()` rejects any date `>= '2020-01-01'` (heartbeat/recovery test rows strictly target `1999-12-10`).
++  - Today's exact `d1_write_budget_daily` row (`reserved_writes`, `observed_writes`, `estimated_writes`, `highest_stage_alert`, `updated_at`) is snapshotted before Job E and restored (`UPDATE` or `DELETE` if absent) in `finally`.
++- **Settings & Routing Restoration:** Exact snapshotted `settings` keys (`security.d1_write_guard_enabled`, `security.provider_host_allowlist`, `plan.d1`, `gateway.default_rate_limit_per_min`, `admin.default_rate_limit_per_min`) and `routing_policies` fields are restored in `finally`.
++- **Fail-Loud Cleanup:** `CleanupTracker.cleanupAll()` runs every cleanup step independently, collects all step errors (redacting secrets), and throws if any deletion or restoration fails so staging pollution is never silently ignored.
++- **Post-Run Audit:** Job F verifies `baseline_settings_json` equality and `baseline_counts_json` parity across all monitored tables.
++
++---
++
++## 9. Exact Verification Harness SHA
++
++- **Approved Runnable Harness SHA (`approved_harness_sha`):** `4f97acb3dc9ae6eb330b4f9401304dc64a2474e6`
++  - Branch: `verify/phase-1b-staging-harness`
++  - Parent: `05890f7f34627d567445b689896aa5eb5e1e4243` (`main`)
++  - Contains the complete workflow, TypeScript runner modules, and regression tests verified above.
++
++---
++
++## 10. Remaining Risks
++
++1. **Unverified Live Linux / Cloudflare Execution:** Because GitHub Actions execution, staging Worker deployment, secret updates, and live D1/provider calls were strictly prohibited in this task, end-to-end execution against real `wrangler` CLI on `ubuntu-latest` and real Cloudflare REST APIs remains to be tested once Job A is explicitly authorized by the owner.
++2. **External Mock Origin Prerequisite:** Before running `full_staging_verify`, the owner must deploy/provide an HTTPS port-443 mock origin (`mock_provider_base_url`) supporting `/s/ok`, `/s/sse`, `/s/401`, `/s/403-json`, `/s/403-waf`, `/s/429` (`Retry-After: 45`), `/s/503`, and `/s/timeout`.
++3. **Hard Abrupt Cancellation (`SIGKILL`):** If a runner process is abruptly killed mid-flight (`SIGKILL`/cancel timeout) while Node is creating test data, bash `trap` + per-job `if: always()` + Job F will still scramble `OWNER_ADMIN_TOKEN_HASH` and detect table/settings drift in Job F, but `_p1b_` probe rows created before cancellation would remain isolated on staging until cleaned up explicitly.
++4. **Sequential `PacedAdminClient` Duration:** With `minIntervalMs: 2200`, Jobs C (~30 admin calls) and D (~40 admin calls) stay comfortably within `[env.staging.ratelimits]` (`limit = 5, period = 10`), taking ~2–3 minutes total when run live.
++5. **Untracked Earlier Reports in Local Working Directory:** Earlier audit markdown files (`PHASE_1B_CI_VERIFICATION_REPORT.md`, `PHASE_1B_STAGING_PREFLIGHT_AUDIT.md`, `PHASE_1B_STAGING_WORKFLOW_DESIGN_REVIEW.md`) exist untracked in the local workspace root and were deliberately excluded from `verify/phase-1b-staging-harness` to preserve the strict path-scope allowlist.
++
++---
++
++## 11. Confirmation `main` and Frozen Baselines Are Unchanged
++
++Confirmed against local Git state and repository files:
++- Local `main` == `05890f7f34627d567445b689896aa5eb5e1e4243` (identical to `origin/main`).
++- `backend/src/**`: **0 files modified**.
++- `backend/migrations/**`: Only `0001_init.sql`, `0002_seed_defaults.sql`, `0003_circuit_window.sql`, `0004_d1_write_budget.sql` exist (`0005_accounts.sql` does NOT exist).
++- `docs/00-master-spec.md`: Unchanged (`sha256`: `cd563628a2f70467258a357a45fc02c19390159953bb8a6558793975471ef1ef`).
++- `.github/workflows/staging-verify.yml` and `.github/workflows/backend-ci.yml`: Unchanged.
++- `HAVENORA1/Tikala` / Flutter application: Untouched.
++- Cloudflare Workers / Staging D1 / Staging KV / GitHub Secrets / GitHub Actions: Zero executions and zero mutations performed.
 diff --git a/backend/scripts/phase1b-staging/cli.ts b/backend/scripts/phase1b-staging/cli.ts
 new file mode 100644
-index 0000000..3843871
+index 0000000..fecf9d4
 --- /dev/null
 +++ b/backend/scripts/phase1b-staging/cli.ts
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,152 @@
 +import {
 +  createFetchHttpTransport,
 +  createWranglerD1Executor,
 +  getNodeProcess,
 +  PacedAdminClient,
++  recoverIncompleteRun,
 +  redactSecrets,
 +} from './common.js';
 +import { runJobCAdminTests } from './job-c-admin.js';
@@ -962,6 +1601,10 @@ index 0000000..3843871
 +  type DisposableProviderName,
 +} from './job-d-provider.js';
 +import { runJobED1BudgetTests } from './job-e-d1-budget.js';
++import {
++  evaluateEncryptionKeyLifecycle,
++  type ExistingEncryptionKeyPolicy,
++} from './safety.js';
 +
 +function requireEnv(name: string): string {
 +  const val = getNodeProcess().env[name]?.trim();
@@ -985,40 +1628,71 @@ index 0000000..3843871
 +  return out;
 +}
 +
++async function writeEvidenceFile(pathStr: string, payload: unknown): Promise<void> {
++  const modName = 'node:fs/promises';
++  const fs = (await import(modName)) as {
++    writeFile(file: string, data: string, encoding: 'utf8'): Promise<void>;
++  };
++  await fs.writeFile(pathStr, JSON.stringify(payload, null, 2), 'utf8');
++}
++
 +async function main(): Promise<void> {
 +  const proc = getNodeProcess();
 +  const job = requireEnv('STAGING_HARNESS_JOB');
-+  const stagingUrl = requireEnv('STAGING_URL');
-+  const adminToken = requireEnv('EPHEM_ADMIN');
 +  const accountId = requireEnv('CLOUDFLARE_ACCOUNT_ID');
 +  const apiToken = requireEnv('CLOUDFLARE_API_TOKEN');
 +  const databaseName = proc.env.EXPECTED_D1_NAME?.trim() || 'relaynest-db-staging';
 +
 +  const secretsToMask = [
-+    adminToken,
++    proc.env.EPHEM_ADMIN ?? '',
 +    apiToken,
++    proc.env.STAGING_CREDENTIAL_ENCRYPTION_KEY ?? '',
 +    proc.env.DISPOSABLE_OPENROUTER_KEY ?? '',
 +    proc.env.DISPOSABLE_GROQ_KEY ?? '',
 +    proc.env.DISPOSABLE_GEMINI_KEY ?? '',
 +    proc.env.DISPOSABLE_CEREBRAS_KEY ?? '',
 +  ];
 +
-+  const client = new PacedAdminClient({
-+    baseUrl: stagingUrl,
-+    adminToken,
-+    transport: createFetchHttpTransport(),
-+    minIntervalMs: 2200,
-+    knownSecrets: secretsToMask,
-+  });
-+
-+  const d1 = createWranglerD1Executor({
-+    databaseName,
-+    accountId,
-+    apiToken,
-+    cwd: proc.env.RUNTIME_BACKEND_DIR?.trim() || proc.cwd(),
-+  });
-+
 +  try {
++    if (job === 'key-gate') {
++      const preflightCredentialsCount = Number(requireEnv('PREFLIGHT_CREDENTIALS_COUNT'));
++      const liveCredentialsCount = Number(requireEnv('LIVE_CREDENTIALS_COUNT'));
++      const liveEncryptionKeyPresent = requireEnv('LIVE_ENCRYPTION_KEY_PRESENT') === 'true';
++      const existingKeyPolicy = requireEnv('EXISTING_KEY_POLICY') as ExistingEncryptionKeyPolicy;
++      const writeFreezeConfirmed = proc.env.CONFIRM_STAGING_WRITE_FREEZE === 'YES_STAGING_EXCLUSIVE_FREEZE';
++      const isolatedDatabaseConfirmed =
++        proc.env.ISOLATED_DATABASE_VERIFIED === 'true';
++      const decision = evaluateEncryptionKeyLifecycle({
++        preflightCredentialsCount,
++        liveCredentialsCount,
++        liveEncryptionKeyPresent,
++        existingKeyPolicy,
++        writeFreezeConfirmed,
++        isolatedDatabaseConfirmed,
++        dedicatedKeyBase64: proc.env.STAGING_CREDENTIAL_ENCRYPTION_KEY,
++      });
++      console.log(JSON.stringify(decision));
++      return;
++    }
++
++    const stagingUrl = requireEnv('STAGING_URL');
++    const adminToken = requireEnv('EPHEM_ADMIN');
++
++    const client = new PacedAdminClient({
++      baseUrl: stagingUrl,
++      adminToken,
++      transport: createFetchHttpTransport(),
++      minIntervalMs: 2200,
++      knownSecrets: secretsToMask,
++    });
++
++    const d1 = createWranglerD1Executor({
++      databaseName,
++      accountId,
++      apiToken,
++      cwd: proc.env.RUNTIME_BACKEND_DIR?.trim() || proc.cwd(),
++    });
++
 +    if (job === 'c') {
 +      const res = await runJobCAdminTests(client, d1, {
 +        enableAnalyticsRefreshTest: proc.env.ENABLE_ANALYTICS_REFRESH_TEST === 'true',
@@ -1034,8 +1708,25 @@ index 0000000..3843871
 +      console.log(JSON.stringify({ job: 'd', status: 'PASS', ...res }));
 +    } else if (job === 'e') {
 +      const mockBaseUrl = requireEnv('MOCK_BASE_URL');
-+      const res = await runJobED1BudgetTests(client, d1, { mockBaseUrl });
++      const isolatedStagingConfirmed = proc.env.ISOLATED_STAGING_CONFIRMED === 'true';
++      const res = await runJobED1BudgetTests(client, d1, {
++        mockBaseUrl,
++        isolatedStagingConfirmed,
++      });
 +      console.log(JSON.stringify({ job: 'e', status: 'PASS', ...res }));
++    } else if (job === 'recover') {
++      const targetRunId = requireEnv('RECOVERY_RUN_ID');
++      const ownerAuthorized =
++        proc.env.OWNER_AUTHORIZED_RECOVERY === 'CONFIRM_RECOVERY_CLEANUP_ONLY';
++      const evidencePath = requireEnv('RECOVERY_EVIDENCE_PATH');
++      const res = await recoverIncompleteRun(client, d1, {
++        targetRunId,
++        ownerAuthorized,
++        preserveEvidence: async (bundle) => {
++          await writeEvidenceFile(evidencePath, bundle);
++        },
++      });
++      console.log(JSON.stringify({ job: 'recover', status: 'PASS', ...res }));
 +    } else {
 +      throw new Error(`Unsupported STAGING_HARNESS_JOB: "${job}"`);
 +    }
@@ -1049,10 +1740,10 @@ index 0000000..3843871
 +void main();
 diff --git a/backend/scripts/phase1b-staging/common.ts b/backend/scripts/phase1b-staging/common.ts
 new file mode 100644
-index 0000000..71d4e9b
+index 0000000..0b06f27
 --- /dev/null
 +++ b/backend/scripts/phase1b-staging/common.ts
-@@ -0,0 +1,670 @@
+@@ -0,0 +1,1084 @@
 +export interface NodeProcessHandle {
 +  env: Record<string, string | undefined>;
 +  cwd(): string;
@@ -1404,6 +2095,74 @@ index 0000000..71d4e9b
 +  updated_at: number;
 +}
 +
++export interface SyntheticBudgetSnapshotEntry {
++  utcDate: string;
++  existedBefore: boolean;
++  row: SnapshotBudgetRow | null;
++}
++
++export interface StagingRunManifest {
++  version: 1;
++  runId: string;
++  jobName: string;
++  startedMs: number;
++  providerIds: string[];
++  credentialIds: string[];
++  groupIds: string[];
++  modelIds: string[];
++  keyIds: string[];
++  requestIds: string[];
++  usageEventIds: string[];
++  alertIds: string[];
++  auditIds: string[];
++  hostingMetricIds: string[];
++  reservationIds: string[];
++  usageDailyKeys: Array<{ date: string; providerId: string; credentialId: string }>;
++  syntheticBudgetSnapshots: SyntheticBudgetSnapshotEntry[];
++  todayBudgetDate: string | null;
++  todayBudgetSnapshot: SnapshotBudgetRow | null;
++  shouldRestoreTodayBudget: boolean;
++  baselineExternalRequestIds: string[];
++  baselineExternalReservationIds: string[];
++  expectedTodayObservedAtRestore: number | null;
++  settingsBaseline: Record<string, unknown> | null;
++  routingBaseline: SnapshotRoutingPolicy | null;
++}
++
++export interface IncompleteRunRecord {
++  auditId: string;
++  runId: string;
++  jobName: string;
++  createdAt: number;
++  manifest: StagingRunManifest;
++}
++
++export interface RecoveryEvidenceBundle {
++  runId: string;
++  auditId: string;
++  detectedAt: number;
++  manifest: StagingRunManifest;
++  liveRows: {
++    providers: Array<Record<string, unknown>>;
++    credentials: Array<Record<string, unknown>>;
++    fallbackGroups: Array<Record<string, unknown>>;
++    models: Array<Record<string, unknown>>;
++    gatewayClients: Array<Record<string, unknown>>;
++    gatewayRequests: Array<Record<string, unknown>>;
++    reservations: Array<Record<string, unknown>>;
++    budgetDaily: Array<Record<string, unknown>>;
++    settings: Array<Record<string, unknown>>;
++  };
++}
++
++export function assertHistoricalBudgetDate(utcDate: string): string {
++  const clean = assertSafeUtcDate(utcDate);
++  if (clean >= '2020-01-01') {
++    throw new Error(`Synthetic budget date must be strictly historical (< 2020-01-01), got "${clean}".`);
++  }
++  return clean;
++}
++
 +export interface SnapshotRoutingPolicy {
 +  selection_strategy: string;
 +  free_only: boolean;
@@ -1418,6 +2177,8 @@ index 0000000..71d4e9b
 +}
 +
 +export class CleanupTracker {
++  readonly runId: string;
++  readonly jobName: string;
 +  readonly modelIds = new Set<string>();
 +  readonly credentialIds = new Set<string>();
 +  readonly groupIds = new Set<string>();
@@ -1430,19 +2191,27 @@ index 0000000..71d4e9b
 +  readonly hostingMetricIds = new Set<string>();
 +  readonly reservationIds = new Set<string>();
 +  readonly usageDailyKeys: Array<{ date: string; providerId: string; credentialId: string }> = [];
-+  readonly syntheticBudgetDates = new Set<string>();
++  readonly syntheticBudgetSnapshots = new Map<string, SyntheticBudgetSnapshotEntry>();
 +
 +  private settingsBaseline: Record<string, unknown> | null = null;
 +  private routingBaseline: SnapshotRoutingPolicy | null = null;
 +  private todayBudgetDate: string | null = null;
 +  private todayBudgetSnapshot: SnapshotBudgetRow | null = null;
 +  private shouldRestoreTodayBudget = false;
++  private readonly baselineExternalRequestIds = new Set<string>();
++  private readonly baselineExternalReservationIds = new Set<string>();
++  private expectedTodayObservedAtRestore: number | null = null;
++  private journalWritten = false;
 +  private testStartedMs = Date.now();
 +
 +  constructor(
 +    private readonly client: PacedAdminClient,
 +    private readonly d1: D1Executor,
-+  ) {}
++    options?: { runId?: string; jobName?: string },
++  ) {
++    this.runId = options?.runId ? assertSafeId(options.runId, 'runId') : newProbeId('p1brun');
++    this.jobName = options?.jobName ?? 'staging_verify';
++  }
 +
 +  markStart(): void {
 +    this.testStartedMs = Date.now();
@@ -1485,6 +2254,64 @@ index 0000000..71d4e9b
 +          updated_at: Number(row.updated_at ?? 0),
 +        }
 +      : null;
++
++    const extReqs = await this.d1.query<{ id: string }>(`SELECT id FROM gateway_requests;`);
++    this.baselineExternalRequestIds.clear();
++    for (const r of extReqs) this.baselineExternalRequestIds.add(String(r.id));
++
++    const extRsvs = await this.d1.query<{ id: string }>(
++      `SELECT id FROM d1_write_reservations WHERE utc_date = ${sqlLit(this.todayBudgetDate)};`,
++    );
++    this.baselineExternalReservationIds.clear();
++    for (const r of extRsvs) this.baselineExternalReservationIds.add(String(r.id));
++  }
++
++  setExpectedTodayObservedAtRestore(observedWrites: number): void {
++    this.expectedTodayObservedAtRestore = observedWrites;
++  }
++
++  async detectConcurrentTodayActivity(): Promise<{ concurrent: boolean; reason?: string }> {
++    if (!this.todayBudgetDate) return { concurrent: false };
++    await this.discoverGeneratedRecords();
++
++    const reqRows = await this.d1.query<{ id: string }>(`SELECT id FROM gateway_requests;`);
++    const unexpectedReqs = reqRows
++      .map((r) => String(r.id))
++      .filter((id) => !this.baselineExternalRequestIds.has(id) && !this.requestIds.has(id));
++    if (unexpectedReqs.length > 0) {
++      return {
++        concurrent: true,
++        reason: `Untracked concurrent gateway_requests row(s) detected: ${unexpectedReqs.join(', ')}`,
++      };
++    }
++
++    const rsvRows = await this.d1.query<{ id: string }>(
++      `SELECT id FROM d1_write_reservations WHERE utc_date = ${sqlLit(this.todayBudgetDate)};`,
++    );
++    const unexpectedRsvs = rsvRows
++      .map((r) => String(r.id))
++      .filter((id) => !this.baselineExternalReservationIds.has(id) && !this.reservationIds.has(id));
++    if (unexpectedRsvs.length > 0) {
++      return {
++        concurrent: true,
++        reason: `Untracked concurrent d1_write_reservations row(s) on ${this.todayBudgetDate}: ${unexpectedRsvs.join(', ')}`,
++      };
++    }
++
++    if (this.expectedTodayObservedAtRestore !== null) {
++      const budgetRows = await this.d1.query<{ observed_writes: number }>(
++        `SELECT observed_writes FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(this.todayBudgetDate)};`,
++      );
++      const currentObserved = Number(budgetRows[0]?.observed_writes ?? -1);
++      if (currentObserved !== this.expectedTodayObservedAtRestore) {
++        return {
++          concurrent: true,
++          reason: `Today budget observed_writes drifted concurrently (${currentObserved} != expected ${this.expectedTodayObservedAtRestore}).`,
++        };
++      }
++    }
++
++    return { concurrent: false };
 +  }
 +
 +  trackUsageDailyKey(date: string, providerId: string, credentialId: string): void {
@@ -1495,12 +2322,122 @@ index 0000000..71d4e9b
 +    });
 +  }
 +
-+  trackSyntheticBudgetDate(utcDate: string): void {
-+    const clean = assertSafeUtcDate(utcDate);
-+    if (clean >= '2020-01-01') {
-+      throw new Error(`Synthetic budget date must be strictly historical (< 2020-01-01), got "${clean}".`);
++  async snapshotSyntheticBudgetDate(utcDate: string): Promise<SyntheticBudgetSnapshotEntry> {
++    const clean = assertHistoricalBudgetDate(utcDate);
++    const existing = this.syntheticBudgetSnapshots.get(clean);
++    if (existing) return existing;
++
++    const rows = await this.d1.query<Record<string, unknown>>(
++      `SELECT utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at
++       FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(clean)};`,
++    );
++    const row = rows[0];
++    const entry: SyntheticBudgetSnapshotEntry = {
++      utcDate: clean,
++      existedBefore: Boolean(row),
++      row: row
++        ? {
++            utc_date: String(row.utc_date),
++            reserved_writes: Number(row.reserved_writes ?? 0),
++            observed_writes: Number(row.observed_writes ?? 0),
++            estimated_writes: Number(row.estimated_writes ?? 0),
++            highest_stage_alert: Number(row.highest_stage_alert ?? 0),
++            updated_at: Number(row.updated_at ?? 0),
++          }
++        : null,
++    };
++    this.syntheticBudgetSnapshots.set(clean, entry);
++    return entry;
++  }
++
++  toManifest(): StagingRunManifest {
++    return {
++      version: 1,
++      runId: this.runId,
++      jobName: this.jobName,
++      startedMs: this.testStartedMs,
++      providerIds: Array.from(this.providerIds),
++      credentialIds: Array.from(this.credentialIds),
++      groupIds: Array.from(this.groupIds),
++      modelIds: Array.from(this.modelIds),
++      keyIds: Array.from(this.keyIds),
++      requestIds: Array.from(this.requestIds),
++      usageEventIds: Array.from(this.usageEventIds),
++      alertIds: Array.from(this.alertIds),
++      auditIds: Array.from(this.auditIds),
++      hostingMetricIds: Array.from(this.hostingMetricIds),
++      reservationIds: Array.from(this.reservationIds),
++      usageDailyKeys: structuredClone(this.usageDailyKeys),
++      syntheticBudgetSnapshots: Array.from(this.syntheticBudgetSnapshots.values()),
++      todayBudgetDate: this.todayBudgetDate,
++      todayBudgetSnapshot: structuredClone(this.todayBudgetSnapshot),
++      shouldRestoreTodayBudget: this.shouldRestoreTodayBudget,
++      baselineExternalRequestIds: Array.from(this.baselineExternalRequestIds),
++      baselineExternalReservationIds: Array.from(this.baselineExternalReservationIds),
++      expectedTodayObservedAtRestore: this.expectedTodayObservedAtRestore,
++      settingsBaseline: structuredClone(this.settingsBaseline),
++      routingBaseline: structuredClone(this.routingBaseline),
++    };
++  }
++
++  static fromManifest(
++    client: PacedAdminClient,
++    d1: D1Executor,
++    manifest: StagingRunManifest,
++  ): CleanupTracker {
++    const tracker = new CleanupTracker(client, d1, {
++      runId: manifest.runId,
++      jobName: manifest.jobName,
++    });
++    tracker.testStartedMs = manifest.startedMs;
++    for (const id of manifest.providerIds) tracker.providerIds.add(assertSafeId(id));
++    for (const id of manifest.credentialIds) tracker.credentialIds.add(assertSafeId(id));
++    for (const id of manifest.groupIds) tracker.groupIds.add(assertSafeId(id));
++    for (const id of manifest.modelIds) tracker.modelIds.add(assertSafeId(id));
++    for (const id of manifest.keyIds) tracker.keyIds.add(assertSafeId(id));
++    for (const id of manifest.requestIds) tracker.requestIds.add(assertSafeId(id));
++    for (const id of manifest.usageEventIds) tracker.usageEventIds.add(assertSafeId(id));
++    for (const id of manifest.alertIds) tracker.alertIds.add(assertSafeId(id));
++    for (const id of manifest.auditIds) tracker.auditIds.add(assertSafeId(id));
++    for (const id of manifest.hostingMetricIds) tracker.hostingMetricIds.add(assertSafeId(id));
++    for (const id of manifest.reservationIds) tracker.reservationIds.add(assertSafeId(id));
++    for (const k of manifest.usageDailyKeys) {
++      tracker.trackUsageDailyKey(k.date, k.providerId, k.credentialId);
 +    }
-+    this.syntheticBudgetDates.add(clean);
++    for (const snap of manifest.syntheticBudgetSnapshots) {
++      assertHistoricalBudgetDate(snap.utcDate);
++      tracker.syntheticBudgetSnapshots.set(snap.utcDate, structuredClone(snap));
++    }
++    tracker.todayBudgetDate = manifest.todayBudgetDate;
++    tracker.todayBudgetSnapshot = structuredClone(manifest.todayBudgetSnapshot);
++    tracker.shouldRestoreTodayBudget = manifest.shouldRestoreTodayBudget;
++    for (const id of manifest.baselineExternalRequestIds) {
++      tracker.baselineExternalRequestIds.add(assertSafeId(id));
++    }
++    for (const id of manifest.baselineExternalReservationIds) {
++      tracker.baselineExternalReservationIds.add(assertSafeId(id));
++    }
++    tracker.expectedTodayObservedAtRestore = manifest.expectedTodayObservedAtRestore;
++    tracker.settingsBaseline = structuredClone(manifest.settingsBaseline);
++    tracker.routingBaseline = structuredClone(manifest.routingBaseline);
++    return tracker;
++  }
++
++  async flushJournal(
++    action: 'staging.verify.in_progress' | 'staging.verify.recovered' = 'staging.verify.in_progress',
++  ): Promise<void> {
++    const journalId = `aud_${this.runId}`;
++    const safeJson = this.client.redact(JSON.stringify(this.toManifest()));
++    const now = Date.now();
++    await this.d1.execute(`
++      INSERT INTO audit_events (id, actor, action, resource_type, resource_id, safe_metadata_json, created_at)
++      VALUES (${sqlLit(journalId)}, 'staging_harness', ${sqlLit(action)}, 'staging_verify_run', ${sqlLit(this.runId)}, ${sqlLit(safeJson)}, ${now})
++      ON CONFLICT(id) DO UPDATE SET
++        action = excluded.action,
++        safe_metadata_json = excluded.safe_metadata_json,
++        created_at = excluded.created_at;
++    `);
++    this.journalWritten = true;
 +  }
 +
 +  async discoverGeneratedRecords(options?: {
@@ -1642,9 +2579,23 @@ index 0000000..71d4e9b
 +      }
 +    });
 +
-+    await runStep('delete_synthetic_budget_dates', async () => {
-+      for (const d of this.syntheticBudgetDates) {
-+        await this.d1.execute(`DELETE FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(d)};`);
++    await runStep('restore_synthetic_budget_dates', async () => {
++      for (const snap of this.syntheticBudgetSnapshots.values()) {
++        if (snap.existedBefore && snap.row) {
++          await this.d1.execute(
++            `UPDATE d1_write_budget_daily SET
++               reserved_writes = ${sqlLit(snap.row.reserved_writes)},
++               observed_writes = ${sqlLit(snap.row.observed_writes)},
++               estimated_writes = ${sqlLit(snap.row.estimated_writes)},
++               highest_stage_alert = ${sqlLit(snap.row.highest_stage_alert)},
++               updated_at = ${sqlLit(snap.row.updated_at)}
++             WHERE utc_date = ${sqlLit(snap.utcDate)};`,
++          );
++        } else {
++          await this.d1.execute(
++            `DELETE FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(snap.utcDate)};`,
++          );
++        }
 +      }
 +    });
 +
@@ -1652,6 +2603,12 @@ index 0000000..71d4e9b
 +      const utcDate = this.todayBudgetDate;
 +      const snap = this.todayBudgetSnapshot;
 +      await runStep('restore_today_budget', async () => {
++        const conc = await this.detectConcurrentTodayActivity();
++        if (conc.concurrent) {
++          throw new Error(
++            `CONCURRENT_BUDGET_WRITES_DETECTED: Refusing to overwrite today's d1_write_budget_daily row for ${utcDate} or claim exact restoration (${conc.reason}).`,
++          );
++        }
 +        if (!snap) {
 +          await this.d1.execute(`DELETE FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(utcDate)};`);
 +        } else {
@@ -1702,7 +2659,149 @@ index 0000000..71d4e9b
 +    if (errors.length > 0) {
 +      throw new Error(`Staging cleanup/restoration failed (${errors.length} error(s)):\n${errors.join('\n')}`);
 +    }
++
++    if (this.journalWritten) {
++      await deleteRowsByExactIds(this.d1, 'audit_events', 'id', [`aud_${this.runId}`]);
++      this.journalWritten = false;
++    }
 +  }
++}
++
++export async function detectIncompleteRuns(d1: D1Executor): Promise<IncompleteRunRecord[]> {
++  const rows = await d1.query<{
++    id: string;
++    resource_id: string | null;
++    safe_metadata_json: string;
++    created_at: number;
++  }>(
++    `SELECT id, resource_id, safe_metadata_json, created_at
++     FROM audit_events
++     WHERE resource_type = 'staging_verify_run' AND action = 'staging.verify.in_progress'
++     ORDER BY created_at DESC;`,
++  );
++
++  const out: IncompleteRunRecord[] = [];
++  for (const row of rows) {
++    let parsed: StagingRunManifest;
++    try {
++      parsed = JSON.parse(String(row.safe_metadata_json)) as StagingRunManifest;
++    } catch {
++      throw new Error(`Corrupt staging_verify_run journal JSON on audit_events id="${row.id}".`);
++    }
++    const runId = String(row.resource_id ?? parsed.runId ?? '');
++    if (!runId) {
++      throw new Error(`Missing runId in staging_verify_run row "${row.id}".`);
++    }
++    out.push({
++      auditId: String(row.id),
++      runId,
++      jobName: parsed.jobName || 'unknown',
++      createdAt: Number(row.created_at ?? 0),
++      manifest: parsed,
++    });
++  }
++  return out;
++}
++
++async function queryExactIds(
++  d1: D1Executor,
++  table: string,
++  col: string,
++  ids: Iterable<string>,
++): Promise<Array<Record<string, unknown>>> {
++  const clean = Array.from(new Set(ids)).map((id) => assertSafeId(id, `${table}.${col}`));
++  if (clean.length === 0) return [];
++  const inList = clean.map((id) => sqlLit(id)).join(',');
++  return d1.query<Record<string, unknown>>(`SELECT * FROM ${table} WHERE ${col} IN (${inList});`);
++}
++
++export async function recoverIncompleteRun(
++  client: PacedAdminClient,
++  d1: D1Executor,
++  options: {
++    targetRunId: string;
++    ownerAuthorized: boolean;
++    preserveEvidence: (evidence: RecoveryEvidenceBundle) => Promise<void> | void;
++  },
++): Promise<{ recoveredRunId: string; auditId: string }> {
++  if (options.ownerAuthorized !== true) {
++    throw new Error(
++      'RECOVERY_UNAUTHORIZED: Abrupt-cancellation recovery cleanup requires explicit owner authorization.',
++    );
++  }
++  const cleanRunId = assertSafeId(options.targetRunId, 'targetRunId');
++  const incomplete = await detectIncompleteRuns(d1);
++  const match = incomplete.find((r) => r.runId === cleanRunId);
++  if (!match) {
++    throw new Error(
++      `INCOMPLETE_RUN_NOT_FOUND: No in-progress staging_verify_run journal found for runId="${cleanRunId}". Refusing prefix-based guessing.`,
++    );
++  }
++
++  const m = match.manifest;
++  const tracker = CleanupTracker.fromManifest(client, d1, m);
++  // Discover FK children strictly linked to recorded parent IDs BEFORE taking evidence snapshot
++  await tracker.discoverGeneratedRecords();
++  const fullManifest = tracker.toManifest();
++
++  const budgetDates = Array.from(
++    new Set([
++      ...fullManifest.syntheticBudgetSnapshots.map((s) => s.utcDate),
++      ...(fullManifest.todayBudgetDate ? [fullManifest.todayBudgetDate] : []),
++    ]),
++  );
++
++  const evidence: RecoveryEvidenceBundle = {
++    runId: match.runId,
++    auditId: match.auditId,
++    detectedAt: Date.now(),
++    manifest: fullManifest,
++    liveRows: {
++      providers: await queryExactIds(d1, 'providers', 'id', fullManifest.providerIds),
++      credentials: await queryExactIds(d1, 'credentials', 'id', fullManifest.credentialIds),
++      fallbackGroups: await queryExactIds(d1, 'fallback_groups', 'id', fullManifest.groupIds),
++      models: await queryExactIds(d1, 'models', 'id', fullManifest.modelIds),
++      gatewayClients: await queryExactIds(d1, 'gateway_clients', 'id', fullManifest.keyIds),
++      gatewayRequests: await queryExactIds(d1, 'gateway_requests', 'id', fullManifest.requestIds),
++      reservations: await queryExactIds(d1, 'd1_write_reservations', 'id', fullManifest.reservationIds),
++      budgetDaily:
++        budgetDates.length > 0
++          ? await d1.query<Record<string, unknown>>(
++              `SELECT * FROM d1_write_budget_daily WHERE utc_date IN (${budgetDates.map((d) => sqlLit(d)).join(',')});`,
++            )
++          : [],
++      settings: await d1.query<Record<string, unknown>>('SELECT key, value_json, updated_at FROM settings ORDER BY key ASC;'),
++    },
++  };
++
++  // Preserve evidence strictly BEFORE modifying or deleting any database rows
++  await options.preserveEvidence(evidence);
++
++  await tracker.cleanupAll();
++  await d1.execute(`
++    UPDATE audit_events
++    SET action = 'staging.verify.recovered',
++        safe_metadata_json = ${sqlLit(
++          client.redact(
++            JSON.stringify({
++              recoveredRunId: match.runId,
++              recoveredAt: Date.now(),
++              recoveredCounts: {
++                providers: fullManifest.providerIds.length,
++                credentials: fullManifest.credentialIds.length,
++                groups: fullManifest.groupIds.length,
++                models: fullManifest.modelIds.length,
++                keys: fullManifest.keyIds.length,
++                requests: fullManifest.requestIds.length,
++                reservations: fullManifest.reservationIds.length,
++              },
++            }),
++          ),
++        )}
++    WHERE id = ${sqlLit(match.auditId)};
++  `);
++
++  return { recoveredRunId: match.runId, auditId: match.auditId };
 +}
 +
 +export async function verifyLiveStagingPreflightGate(
@@ -1710,6 +2809,12 @@ index 0000000..71d4e9b
 +  d1: D1Executor,
 +): Promise<void> {
 +  await d1.verifyDatabaseIdentity(EXPECTED_STAGING_D1_NAME, EXPECTED_STAGING_D1_UUID);
++  const incomplete = await detectIncompleteRuns(d1);
++  if (incomplete.length > 0) {
++    throw new Error(
++      `INCOMPLETE_STAGING_RUNS_DETECTED: Found ${incomplete.length} incomplete prior staging verification run(s) (${incomplete.map((r) => r.runId).join(', ')}). Preserve evidence and run owner-authorized recovery first.`,
++    );
++  }
 +  const diag = await client.admin('GET', '/admin/v1/diagnostics');
 +  assert(diag.status === 200, `GET /admin/v1/diagnostics expected 200, got ${diag.status}`);
 +  const data = diag.json?.data as Record<string, unknown> | undefined;
@@ -1725,10 +2830,10 @@ index 0000000..71d4e9b
 +}
 diff --git a/backend/scripts/phase1b-staging/job-c-admin.ts b/backend/scripts/phase1b-staging/job-c-admin.ts
 new file mode 100644
-index 0000000..3de7a27
+index 0000000..7488329
 --- /dev/null
 +++ b/backend/scripts/phase1b-staging/job-c-admin.ts
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,311 @@
 +import {
 +  assert,
 +  CleanupTracker,
@@ -1753,7 +2858,7 @@ index 0000000..3de7a27
 +  d1: D1Executor,
 +  options: JobCAdminOptions = {},
 +): Promise<JobCResult> {
-+  const tracker = new CleanupTracker(client, d1);
++  const tracker = new CleanupTracker(client, d1, { jobName: 'c' });
 +  tracker.markStart();
 +  const passed: string[] = [];
 +  let analyticsRefreshExecuted = false;
@@ -1805,6 +2910,7 @@ index 0000000..3de7a27
 +    // Track synthetic usage_daily keys strictly before inserting
 +    tracker.trackUsageDailyKey('1999-12-01', pOld, cOld);
 +    tracker.trackUsageDailyKey('1999-12-10', pNew, cNew);
++    await tracker.flushJournal();
 +
 +    await d1.execute(`
 +      INSERT INTO usage_daily (
@@ -1945,6 +3051,7 @@ index 0000000..3de7a27
 +    assert(pResetRes.status === 201, 'Create reset test provider failed');
 +    const resetProvId = String((pResetRes.json?.data as Record<string, unknown>).id);
 +    tracker.providerIds.add(resetProvId);
++    await tracker.flushJournal();
 +
 +    const failTs = Date.now() - 2000;
 +    await d1.execute(`
@@ -1990,6 +3097,7 @@ index 0000000..3de7a27
 +    assert(cGen.status === 201, 'Create generic_http credential failed');
 +    const genCredId = String((cGen.json?.data as Record<string, unknown>).id);
 +    tracker.credentialIds.add(genCredId);
++    await tracker.flushJournal();
 +
 +    const pGenTest = await client.admin('POST', `/admin/v1/providers/${genProvId}/test`);
 +    const cGenTest = await client.admin('POST', `/admin/v1/credentials/${genCredId}/test`);
@@ -2039,10 +3147,10 @@ index 0000000..3de7a27
 +}
 diff --git a/backend/scripts/phase1b-staging/job-d-provider.ts b/backend/scripts/phase1b-staging/job-d-provider.ts
 new file mode 100644
-index 0000000..5e73a53
+index 0000000..f16dbbe
 --- /dev/null
 +++ b/backend/scripts/phase1b-staging/job-d-provider.ts
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,401 @@
 +import {
 +  assert,
 +  CleanupTracker,
@@ -2088,7 +3196,7 @@ index 0000000..5e73a53
 +  d1: D1Executor,
 +  options: JobDProviderOptions,
 +): Promise<JobDResult> {
-+  const tracker = new CleanupTracker(client, d1);
++  const tracker = new CleanupTracker(client, d1, { jobName: 'd' });
 +  tracker.markStart();
 +  const mockPassed: string[] = [];
 +  const disposableProviders: Record<string, 'PASS' | 'SKIPPED'> = {
@@ -2169,6 +3277,7 @@ index 0000000..5e73a53
 +      const credId = String((cRes.json?.data as Record<string, unknown>).id);
 +      tracker.credentialIds.add(credId);
 +      assert(!JSON.stringify(cRes.json).includes(params.secret), 'Credential create leaked plaintext secret');
++      await tracker.flushJournal();
 +      return { provId, credId };
 +    };
 +
@@ -2323,6 +3432,7 @@ index 0000000..5e73a53
 +    assert(kRes.status === 201, 'Create mock gateway key failed');
 +    const gwKey = kRes.json?.data as { id: string; key: string };
 +    tracker.keyIds.add(gwKey.id);
++    await tracker.flushJournal();
 +
 +    // 2 gateway calls trigger P1 circuit opening (threshold=2) while succeeding via P2 fallback
 +    for (let i = 0; i < 2; i += 1) {
@@ -2444,10 +3554,10 @@ index 0000000..5e73a53
 +}
 diff --git a/backend/scripts/phase1b-staging/job-e-d1-budget.ts b/backend/scripts/phase1b-staging/job-e-d1-budget.ts
 new file mode 100644
-index 0000000..91a438c
+index 0000000..7922402
 --- /dev/null
 +++ b/backend/scripts/phase1b-staging/job-e-d1-budget.ts
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,351 @@
 +import {
 +  assert,
 +  CleanupTracker,
@@ -2461,6 +3571,7 @@ index 0000000..91a438c
 +
 +export interface JobED1BudgetOptions {
 +  mockBaseUrl: string;
++  isolatedStagingConfirmed?: boolean;
 +  allowInsecureLocalMockForUnitTest?: boolean;
 +}
 +
@@ -2473,7 +3584,12 @@ index 0000000..91a438c
 +  d1: D1Executor,
 +  options: JobED1BudgetOptions,
 +): Promise<JobEResult> {
-+  const tracker = new CleanupTracker(client, d1);
++  assert(
++    options.isolatedStagingConfirmed === true,
++    'ABORT_NO_ISOLATION: Job E mutates synthetic budget caps/today counters and MUST NOT execute unless isolated staging D1 / write-freeze is explicitly confirmed.',
++  );
++
++  const tracker = new CleanupTracker(client, d1, { jobName: 'e' });
 +  tracker.markStart();
 +  const passed: string[] = [];
 +
@@ -2502,7 +3618,8 @@ index 0000000..91a438c
 +    tracker.trackSettingsSnapshot(origSettings);
 +    tracker.trackRoutingSnapshot(routingRes.json?.data as never);
 +    await tracker.snapshotTodayBudget(todayUtc);
-+    tracker.trackSyntheticBudgetDate(syntheticDate);
++    await tracker.snapshotSyntheticBudgetDate(syntheticDate);
++    await tracker.flushJournal();
 +
 +    // Pre-check quota safety: never proceed if staging already has excessive same-day usage
 +    const todayRows = await d1.query<{ observed_writes: number }>(
@@ -2591,6 +3708,7 @@ index 0000000..91a438c
 +    assert(kRes.status === 201, 'Create budget gateway key failed');
 +    const gwKey = kRes.json?.data as { id: string; key: string };
 +    tracker.keyIds.add(gwKey.id);
++    await tracker.flushJournal();
 +
 +    // E1: Reservation & Reconciliation (single attempt)
 +    const r1 = await client.gateway('POST', '/v1/chat/completions', gwKey.key, {
@@ -2691,13 +3809,20 @@ index 0000000..91a438c
 +
 +    await d1.execute(`
 +      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
-+      VALUES (${sqlLit(syntheticDate)}, 102, 0, 0, 0, ${nowTs});
++      VALUES (${sqlLit(syntheticDate)}, 102, 0, 0, 0, ${nowTs})
++      ON CONFLICT(utc_date) DO UPDATE SET
++        reserved_writes = excluded.reserved_writes,
++        observed_writes = excluded.observed_writes,
++        estimated_writes = excluded.estimated_writes,
++        highest_stage_alert = excluded.highest_stage_alert,
++        updated_at = excluded.updated_at;
 +      INSERT INTO d1_write_reservations (id, request_id, utc_date, status, reserved_writes, heartbeats_writes, stage_alert_claimed, is_streaming, expires_at, created_at, updated_at)
 +      VALUES
 +      (${sqlLit(hbRsvId)}, 'req_hb_syn', ${sqlLit(syntheticDate)}, 'active', 34, 0, 0, 1, ${nowTs + 30_000}, ${nowTs}, ${nowTs}),
 +      (${sqlLit(expRsvId)}, 'req_exp_syn', ${sqlLit(syntheticDate)}, 'active', 34, 0, 0, 0, ${nowTs - 60_000}, ${nowTs - 120_000}, ${nowTs - 120_000}),
 +      (${sqlLit(actRsvId)}, 'req_act_syn', ${sqlLit(syntheticDate)}, 'active', 34, 0, 0, 1, ${nowTs + 300_000}, ${nowTs}, ${nowTs});
 +    `);
++    await tracker.flushJournal();
 +
 +    const hbOut = await d1.query<{ heartbeats_writes: number; expires_at: number }>(`
 +      UPDATE d1_write_reservations
@@ -2731,12 +3856,20 @@ index 0000000..91a438c
 +    assert(statusMap.get(actRsvId) === 'active', 'Active lease was improperly altered by recovery');
 +    passed.push('expired_reservation_recovery');
 +
++    // Verify zero concurrent activity occurred before E5 modifies todayUtc budget row
++    const preE5Conc = await tracker.detectConcurrentTodayActivity();
++    assert(
++      !preE5Conc.concurrent,
++      `ABORT_CONCURRENT_WRITES: ${preE5Conc.reason ?? 'concurrent activity detected before E5'}`,
++    );
++
 +    // E5: Synthetic 99.5% Hard Stop (plan cap = 200 -> threshold = 199) -> 503 + ZERO writes
 +    await d1.execute(`
 +      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
 +      VALUES (${sqlLit(todayUtc)}, 0, 199, 199, 95, ${nowTs})
 +      ON CONFLICT(utc_date) DO UPDATE SET observed_writes = 199, estimated_writes = 199, reserved_writes = 0, updated_at = ${nowTs};
 +    `);
++    tracker.setExpectedTodayObservedAtRestore(199);
 +
 +    const countTable = async (sql: string) => {
 +      const r = await d1.query<{ cnt: number }>(sql);
@@ -2776,28 +3909,409 @@ index 0000000..91a438c
 +    await tracker.cleanupAll();
 +  }
 +}
+diff --git a/backend/scripts/phase1b-staging/safety.ts b/backend/scripts/phase1b-staging/safety.ts
+new file mode 100644
+index 0000000..11bd91f
+--- /dev/null
++++ b/backend/scripts/phase1b-staging/safety.ts
+@@ -0,0 +1,364 @@
++export type ExistingEncryptionKeyPolicy =
++  | 'halt_if_existing_key'
++  | 'preserve_existing_key'
++  | 'align_zero_creds_only';
++
++export interface EncryptionKeyLifecycleInput {
++  preflightCredentialsCount: number;
++  liveCredentialsCount: number;
++  liveEncryptionKeyPresent: boolean;
++  existingKeyPolicy: ExistingEncryptionKeyPolicy;
++  writeFreezeConfirmed: boolean;
++  isolatedDatabaseConfirmed: boolean;
++  dedicatedKeyBase64?: string;
++}
++
++export interface EncryptionKeyLifecycleDecision {
++  action: 'INITIALIZE_ONCE' | 'KEEP_EXISTING_KEY' | 'ALIGN_ZERO_CREDS_ONCE';
++  reason: string;
++}
++
++export const OWNER_REBOOTSTRAP_INSTRUCTIONS = [
++  'Randomizing OWNER_ADMIN_TOKEN_HASH disables any previous staging owner admin token (including prior owner and ephemeral CI tokens).',
++  'If OWNER_ADMIN_TOKEN_HASH invalidation fails or you need interactive staging access again, rotate manually:',
++  '  TOKEN="rna_$(openssl rand -hex 24)"',
++  '  HASH=$(printf "%s" "$TOKEN" | sha256sum | awk "{print \\$1}")',
++  '  printf "%s" "$HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging',
++].join('\n');
++
++const SAFE_HEX_SHA_RE = /^[0-9a-f]{40}$/;
++
++export function isValidBase64Aes256Key(rawBase64: string | undefined): boolean {
++  if (!rawBase64) return false;
++  const trimmed = rawBase64.trim();
++  if (!trimmed || !/^[A-Za-z0-9+/=]+$/.test(trimmed)) return false;
++  try {
++    const bin = atob(trimmed);
++    return bin.length === 32;
++  } catch {
++    return false;
++  }
++}
++
++export function evaluateEncryptionKeyLifecycle(
++  input: EncryptionKeyLifecycleInput,
++): EncryptionKeyLifecycleDecision {
++  if (!input.writeFreezeConfirmed) {
++    throw new Error(
++      'STOP_NO_WRITE_FREEZE: Staging exclusive write-freeze is not confirmed; cannot safely update CREDENTIAL_ENCRYPTION_KEY.',
++    );
++  }
++  if (!input.isolatedDatabaseConfirmed) {
++    throw new Error(
++      'STOP_NO_ISOLATED_DB: Isolated staging D1 verification could not be guaranteed; refusing CREDENTIAL_ENCRYPTION_KEY operation.',
++    );
++  }
++  if (
++    !Number.isInteger(input.preflightCredentialsCount) ||
++    !Number.isInteger(input.liveCredentialsCount) ||
++    input.preflightCredentialsCount < 0 ||
++    input.liveCredentialsCount < 0
++  ) {
++    throw new Error('STOP_INVALID_CREDENTIAL_COUNT: Invalid credential count encountered.');
++  }
++  if (input.preflightCredentialsCount !== input.liveCredentialsCount) {
++    throw new Error(
++      `CREDENTIAL_RACE_DETECTED: Staging credential count changed between Job A preflight (${input.preflightCredentialsCount}) and Job B recheck (${input.liveCredentialsCount}). Aborting without touching CREDENTIAL_ENCRYPTION_KEY.`,
++    );
++  }
++  if (input.liveCredentialsCount > 0) {
++    throw new Error(
++      `EXISTING_CREDENTIALS_PRESENT: ${input.liveCredentialsCount} existing credential(s) found in staging D1. Never overwrite or mismatch CREDENTIAL_ENCRYPTION_KEY while encrypted credentials exist.`,
++    );
++  }
++
++  if (input.liveEncryptionKeyPresent) {
++    if (input.existingKeyPolicy === 'halt_if_existing_key') {
++      throw new Error(
++        'EXISTING_KEY_REQUIRES_DECISION: CREDENTIAL_ENCRYPTION_KEY already exists on staging Worker. Refusing silent overwrite; choose preserve_existing_key (recommended non-destructive compatibility) or explicitly confirm align_zero_creds_only.',
++      );
++    }
++    if (input.existingKeyPolicy === 'preserve_existing_key') {
++      return {
++        action: 'KEEP_EXISTING_KEY',
++        reason:
++          'Staging D1 verified 0 credentials and existing CREDENTIAL_ENCRYPTION_KEY will be preserved untouched.',
++      };
++    }
++    if (!isValidBase64Aes256Key(input.dedicatedKeyBase64)) {
++      throw new Error(
++        'INVALID_STAGING_ENCRYPTION_KEY: STAGING_CREDENTIAL_ENCRYPTION_KEY must decode from base64 to exact 32 bytes (AES-256).',
++      );
++    }
++    return {
++      action: 'ALIGN_ZERO_CREDS_ONCE',
++      reason:
++        'Staging D1 verified 0 credentials under explicit owner align_zero_creds_only compatibility decision.',
++    };
++  }
++
++  if (!isValidBase64Aes256Key(input.dedicatedKeyBase64)) {
++    throw new Error(
++      'INVALID_STAGING_ENCRYPTION_KEY: STAGING_CREDENTIAL_ENCRYPTION_KEY is missing or does not decode to 32 bytes.',
++    );
++  }
++  return {
++    action: 'INITIALIZE_ONCE',
++    reason:
++      'Staging D1 has 0 credentials and no existing CREDENTIAL_ENCRYPTION_KEY; initializing once for lifecycle.',
++  };
++}
++
++export async function invalidateAdminTokenFailClosed(
++  secretUpdater: (randomizedHashHex: string) => Promise<void>,
++): Promise<{
++  status: 'INVALIDATED';
++  randomizedHashApplied: true;
++  previousOwnerTokenDisabled: true;
++}> {
++  const bytes = new Uint8Array(32);
++  const webCrypto = (
++    globalThis as unknown as {
++      crypto?: { getRandomValues(arr: Uint8Array): Uint8Array };
++    }
++  ).crypto;
++  if (!webCrypto?.getRandomValues) {
++    throw new Error('Web Crypto getRandomValues() is unavailable in this runtime.');
++  }
++  webCrypto.getRandomValues(bytes);
++  const hashHex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
++
++  try {
++    await secretUpdater(hashHex);
++  } catch (err) {
++    const detail = err instanceof Error ? err.message : String(err);
++    throw new Error(
++      `ADMIN_TOKEN_INVALIDATION_FAILED: Cloudflare secret update for OWNER_ADMIN_TOKEN_HASH failed (${detail}). Do NOT treat cleanup as succeeded.\n${OWNER_REBOOTSTRAP_INSTRUCTIONS}`,
++    );
++  }
++
++  return {
++    status: 'INVALIDATED',
++    randomizedHashApplied: true,
++    previousOwnerTokenDisabled: true,
++  };
++}
++
++export interface HarnessCheckoutChangedEntry {
++  status: string;
++  mode: string;
++  path: string;
++}
++
++export interface HarnessCheckoutVerifyInput {
++  expectedBackendSha: string;
++  expectedHarnessSha: string;
++  actualBackendSha: string;
++  actualHarnessSha: string;
++  fetchBackendExitCode: number;
++  fetchHarnessExitCode: number;
++  isAncestorOfHarnessBranch: boolean;
++  isDescendantOfBackendMain: boolean;
++  untrackedFiles: string[];
++  changedEntries: HarnessCheckoutChangedEntry[];
++}
++
++export function isAllowedHarnessPath(filePath: string): boolean {
++  if (filePath === '.github/workflows/phase1b-staging-verify.yml') return true;
++  if (filePath === 'backend/tests/phase1b-staging-harness.test.ts') return true;
++  if (filePath === 'PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md') return true;
++  if (filePath === 'PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md') return true;
++  if (
++    filePath.startsWith('backend/scripts/phase1b-staging/') &&
++    filePath.endsWith('.ts') &&
++    !filePath.includes('..')
++  ) {
++    return true;
++  }
++  return false;
++}
++
++export function verifyHarnessCheckoutScope(input: HarnessCheckoutVerifyInput): void {
++  if (input.fetchBackendExitCode !== 0) {
++    throw new Error(
++      `HARNESS_FETCH_FAILED: Mandatory backend baseline fetch exited with code ${input.fetchBackendExitCode}.`,
++    );
++  }
++  if (input.fetchHarnessExitCode !== 0) {
++    throw new Error(
++      `HARNESS_FETCH_FAILED: Mandatory harness branch fetch exited with code ${input.fetchHarnessExitCode}.`,
++    );
++  }
++  if (!SAFE_HEX_SHA_RE.test(input.expectedBackendSha)) {
++    throw new Error(`Invalid expectedBackendSha: "${input.expectedBackendSha}".`);
++  }
++  if (!SAFE_HEX_SHA_RE.test(input.expectedHarnessSha)) {
++    throw new Error(`Invalid expectedHarnessSha: "${input.expectedHarnessSha}".`);
++  }
++  if (input.actualBackendSha !== input.expectedBackendSha) {
++    throw new Error(
++      `BACKEND_SHA_MISMATCH: checked-out backend (${input.actualBackendSha}) != expected (${input.expectedBackendSha}).`,
++    );
++  }
++  if (input.actualHarnessSha !== input.expectedHarnessSha) {
++    throw new Error(
++      `HARNESS_SHA_MISMATCH: checked-out harness (${input.actualHarnessSha}) != expected (${input.expectedHarnessSha}).`,
++    );
++  }
++  if (!input.isAncestorOfHarnessBranch) {
++    throw new Error('HARNESS_ANCESTRY_FAILED: harness SHA is not an ancestor of verify/phase-1b-staging-harness.');
++  }
++  if (!input.isDescendantOfBackendMain) {
++    throw new Error('HARNESS_BASE_FAILED: harness SHA does not descend from immutable main backend SHA.');
++  }
++  if (input.untrackedFiles.length > 0) {
++    throw new Error(
++      `UNTRACKED_FILES_DETECTED: Rejecting dirty harness checkout containing untracked files: ${input.untrackedFiles.join(', ')}`,
++    );
++  }
++  if (input.changedEntries.length === 0) {
++    throw new Error('EMPTY_HARNESS_DIFF: No harness changes found relative to baseline.');
++  }
++
++  for (const entry of input.changedEntries) {
++    if (entry.path.startsWith('backend/src/') || entry.path.startsWith('backend/migrations/')) {
++      throw new Error(
++        `FROZEN_SOURCE_VIOLATION: Runtime/migration path modified in harness diff: ${entry.path}`,
++      );
++    }
++    if (entry.mode === '100755' || entry.mode === '120000') {
++      throw new Error(
++        `DISALLOWED_FILE_MODE: Unexpected executable/symlink mode (${entry.mode}) on ${entry.path}`,
++      );
++    }
++    if (!isAllowedHarnessPath(entry.path)) {
++      throw new Error(`DISALLOWED_HARNESS_PATH: Unexpected file modified/added in harness: ${entry.path}`);
++    }
++  }
++}
++
++export async function computeSha256Hex(content: string): Promise<string> {
++  const webCrypto = (
++    globalThis as unknown as {
++      crypto?: {
++        subtle?: { digest(alg: string, data: Uint8Array): Promise<ArrayBuffer> };
++      };
++    }
++  ).crypto;
++  if (!webCrypto?.subtle?.digest) {
++    throw new Error('Web Crypto subtle.digest() is unavailable.');
++  }
++  const encoded = new TextEncoder().encode(content);
++  const buf = await webCrypto.subtle.digest('SHA-256', encoded);
++  return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
++}
++
++export async function verifyWorkflowArtifactConsistency(input: {
++  workflowText: string;
++  publishedWorkflowText: string;
++  expectedSha256?: string;
++  expectedByteLength?: number;
++}): Promise<{ sha256: string; bytes: number; lines: number }> {
++  const canonicalBytes = new TextEncoder().encode(input.workflowText).length;
++  const publishedBytes = new TextEncoder().encode(input.publishedWorkflowText).length;
++  const canonicalSha = await computeSha256Hex(input.workflowText);
++  const publishedSha = await computeSha256Hex(input.publishedWorkflowText);
++
++  if (canonicalBytes !== publishedBytes || canonicalSha !== publishedSha) {
++    throw new Error(
++      `STALE_WORKFLOW_ARTIFACT: Standalone published workflow (bytes=${publishedBytes}, sha256=${publishedSha}) differs from canonical workflow (bytes=${canonicalBytes}, sha256=${canonicalSha}).`,
++    );
++  }
++  if (input.expectedByteLength !== undefined && canonicalBytes !== input.expectedByteLength) {
++    throw new Error(
++      `STALE_WORKFLOW_SIZE: Expected ${input.expectedByteLength} bytes, got ${canonicalBytes} bytes.`,
++    );
++  }
++  if (input.expectedSha256 !== undefined && canonicalSha !== input.expectedSha256) {
++    throw new Error(
++      `STALE_WORKFLOW_HASH: Expected sha256 ${input.expectedSha256}, got ${canonicalSha}.`,
++    );
++  }
++  return {
++    sha256: canonicalSha,
++    bytes: canonicalBytes,
++    lines: input.workflowText.split(/\r?\n/).length,
++  };
++}
++
++export function extractJobBlock(workflowYaml: string, jobKey: string): string {
++  const lines = workflowYaml.split(/\r?\n/);
++  const startPrefix = `  ${jobKey}:`;
++  const startIdx = lines.findIndex((line) => line === startPrefix);
++  if (startIdx < 0) {
++    throw new Error(`Missing workflow job block "${jobKey}".`);
++  }
++  let endIdx = lines.length;
++  for (let i = startIdx + 1; i < lines.length; i += 1) {
++    const line = lines[i] ?? '';
++    if (/^  [a-zA-Z0-9_-]+:\s*$/.test(line)) {
++      endIdx = i;
++      break;
++    }
++  }
++  return lines.slice(startIdx, endIdx).join('\n');
++}
++
++export function auditWorkflowSecurityPolicy(workflowYaml: string): void {
++  if (/\|\|\s*true\b/.test(workflowYaml)) {
++    throw new Error('WORKFLOW_FAIL_OPEN_VIOLATION: Found forbidden "|| true" fail-open construct in workflow.');
++  }
++
++  const jobA = extractJobBlock(workflowYaml, 'job_a_read_only_preflight');
++  if (!jobA.includes('secrets.CLOUDFLARE_READONLY_API_TOKEN')) {
++    throw new Error('JOB_A_SECRET_SCOPE_VIOLATION: Job A must use dedicated secrets.CLOUDFLARE_READONLY_API_TOKEN.');
++  }
++  if (/^\s*environment:\s*staging\s*$/m.test(jobA)) {
++    throw new Error('JOB_A_SCOPE_VIOLATION: Read-only Job A must not require staging write environment secrets.');
++  }
++  for (const forbiddenSecret of [
++    'CLOUDFLARE_STAGING_WRITE_API_TOKEN',
++    'STAGING_CREDENTIAL_ENCRYPTION_KEY',
++    'STAGING_TEST_',
++  ]) {
++    if (jobA.includes(forbiddenSecret)) {
++      throw new Error(
++        `JOB_A_SECRET_LEAK_RISK: Read-only Job A must not reference mutating/provider secret "${forbiddenSecret}".`,
++      );
++    }
++  }
++  if (/wrangler\s+(deploy|secret\s+put)\b/.test(jobA)) {
++    throw new Error('JOB_A_MUTATION_VIOLATION: Job A must remain strictly read-only.');
++  }
++
++  for (const writeJob of [
++    'job_b_deploy_staging',
++    'job_c_admin_api_tests',
++    'job_d_provider_tests',
++    'job_e_d1_budget_tests',
++    'job_f_post_run_lockdown',
++    'job_g_recovery_cleanup',
++  ]) {
++    const block = extractJobBlock(workflowYaml, writeJob);
++    if (!/^\s*environment:\s*staging\s*$/m.test(block)) {
++      throw new Error(`MISSING_STAGING_ENV: Job "${writeJob}" must enforce "environment: staging".`);
++    }
++    if (!block.includes('secrets.CLOUDFLARE_STAGING_WRITE_API_TOKEN')) {
++      throw new Error(
++        `WRITE_TOKEN_SCOPE_VIOLATION: Job "${writeJob}" must use environment-scoped secrets.CLOUDFLARE_STAGING_WRITE_API_TOKEN.`,
++      );
++    }
++    if (writeJob !== 'job_b_deploy_staging' && block.includes('CREDENTIAL_ENCRYPTION_KEY')) {
++      // Allow ONLY non-mutating comments in Job F explicitly forbidding rotation
++      const nonCommentLines = block
++        .split(/\r?\n/)
++        .filter((l) => !l.trim().startsWith('#'))
++        .join('\n');
++      if (nonCommentLines.includes('CREDENTIAL_ENCRYPTION_KEY')) {
++        throw new Error(
++          `ENCRYPTION_KEY_ROTATION_VIOLATION: Job "${writeJob}" must never touch or reference CREDENTIAL_ENCRYPTION_KEY.`,
++        );
++      }
++    }
++  }
++}
 diff --git a/backend/tests/phase1b-staging-harness.test.ts b/backend/tests/phase1b-staging-harness.test.ts
 new file mode 100644
-index 0000000..dda230b
+index 0000000..9c69808
 --- /dev/null
 +++ b/backend/tests/phase1b-staging-harness.test.ts
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,832 @@
 +import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 +import { createApp } from '../src/index';
 +import { InMemoryIpLimiter } from '../src/services/rate-limit.service';
 +import {
++  assertHistoricalBudgetDate,
 +  assertSafeId,
 +  assertSafeUtcDate,
 +  CleanupTracker,
 +  deleteRowsByExactIds,
++  detectIncompleteRuns,
 +  EXPECTED_STAGING_D1_NAME,
 +  EXPECTED_STAGING_D1_UUID,
 +  PacedAdminClient,
++  recoverIncompleteRun,
 +  redactSecrets,
++  type RecoveryEvidenceBundle,
 +  verifyLiveStagingPreflightGate,
 +  type D1Executor,
 +  type HttpTransport,
 +} from '../scripts/phase1b-staging/common';
++import {
++  auditWorkflowSecurityPolicy,
++  evaluateEncryptionKeyLifecycle,
++  invalidateAdminTokenFailClosed,
++  verifyHarnessCheckoutScope,
++  verifyWorkflowArtifactConsistency,
++} from '../scripts/phase1b-staging/safety';
 +import { runJobCAdminTests } from '../scripts/phase1b-staging/job-c-admin';
 +import { runJobDProviderTests } from '../scripts/phase1b-staging/job-d-provider';
 +import { runJobED1BudgetTests } from '../scripts/phase1b-staging/job-e-d1-budget';
@@ -2999,10 +4513,10 @@ index 0000000..dda230b
 +    };
 +
 +    const tracker = new CleanupTracker(client, failingD1);
-+    expect(() => tracker.trackSyntheticBudgetDate(new Date().toISOString().slice(0, 10))).toThrow(
++    expect(() => assertHistoricalBudgetDate(new Date().toISOString().slice(0, 10))).toThrow(
 +      /strictly historical/i,
 +    );
-+    expect(() => tracker.trackSyntheticBudgetDate('1999-12-10')).not.toThrow();
++    await tracker.snapshotSyntheticBudgetDate('1999-12-10');
 +
 +    tracker.providerIds.add('prv_test_1');
 +    tracker.keyIds.add('key_test_1');
@@ -3217,6 +4731,13 @@ index 0000000..dda230b
 +    `);
 +    await expect(
 +      runJobED1BudgetTests(client, d1, { mockBaseUrl: 'https://mock.relaynest.test' }),
++    ).rejects.toThrow(/ABORT_NO_ISOLATION/i);
++
++    await expect(
++      runJobED1BudgetTests(client, d1, {
++        mockBaseUrl: 'https://mock.relaynest.test',
++        isolatedStagingConfirmed: true,
++      }),
 +    ).rejects.toThrow(/>= 50000/);
 +
 +    // Part B: Safe baseline today budget (observed_writes = 17) is preserved & restored exactly
@@ -3230,6 +4751,7 @@ index 0000000..dda230b
 +
 +    const res = await runJobED1BudgetTests(client, d1, {
 +      mockBaseUrl: 'https://mock.relaynest.test',
++      isolatedStagingConfirmed: true,
 +    });
 +
 +    expect(res.passed).toEqual([
@@ -3267,5 +4789,331 @@ index 0000000..dda230b
 +      .prepare(`SELECT value_json FROM settings WHERE key = 'plan.d1';`)
 +      .get() as { value_json: string };
 +    expect((JSON.parse(planD1Setting.value_json) as { rows_written_per_day: number }).rows_written_per_day).toBe(100000);
++  });
++
++  it('blocks encryption key update when credentials appear between preflight and key gate', () => {
++    const validKey = btoa('0123456789abcdef0123456789abcdef');
++    expect(() =>
++      evaluateEncryptionKeyLifecycle({
++        preflightCredentialsCount: 0,
++        liveCredentialsCount: 1,
++        liveEncryptionKeyPresent: false,
++        existingKeyPolicy: 'preserve_existing_key',
++        writeFreezeConfirmed: true,
++        isolatedDatabaseConfirmed: true,
++        dedicatedKeyBase64: validKey,
++      }),
++    ).toThrow(/CREDENTIAL_RACE_DETECTED/);
++  });
++
++  it('protects existing encryption key and never overwrites blindly or when credentials exist', () => {
++    const validKey = btoa('0123456789abcdef0123456789abcdef');
++
++    expect(() =>
++      evaluateEncryptionKeyLifecycle({
++        preflightCredentialsCount: 0,
++        liveCredentialsCount: 0,
++        liveEncryptionKeyPresent: true,
++        existingKeyPolicy: 'halt_if_existing_key',
++        writeFreezeConfirmed: true,
++        isolatedDatabaseConfirmed: true,
++        dedicatedKeyBase64: validKey,
++      }),
++    ).toThrow(/EXISTING_KEY_REQUIRES_DECISION/);
++
++    expect(
++      evaluateEncryptionKeyLifecycle({
++        preflightCredentialsCount: 0,
++        liveCredentialsCount: 0,
++        liveEncryptionKeyPresent: true,
++        existingKeyPolicy: 'preserve_existing_key',
++        writeFreezeConfirmed: true,
++        isolatedDatabaseConfirmed: true,
++        dedicatedKeyBase64: validKey,
++      }),
++    ).toEqual({
++      action: 'KEEP_EXISTING_KEY',
++      reason: expect.stringMatching(/preserved untouched/i),
++    });
++
++    expect(() =>
++      evaluateEncryptionKeyLifecycle({
++        preflightCredentialsCount: 2,
++        liveCredentialsCount: 2,
++        liveEncryptionKeyPresent: true,
++        existingKeyPolicy: 'align_zero_creds_only',
++        writeFreezeConfirmed: true,
++        isolatedDatabaseConfirmed: true,
++        dedicatedKeyBase64: validKey,
++      }),
++    ).toThrow(/EXISTING_CREDENTIALS_PRESENT/);
++
++    expect(() =>
++      evaluateEncryptionKeyLifecycle({
++        preflightCredentialsCount: 0,
++        liveCredentialsCount: 0,
++        liveEncryptionKeyPresent: false,
++        existingKeyPolicy: 'halt_if_existing_key',
++        writeFreezeConfirmed: false,
++        isolatedDatabaseConfirmed: true,
++        dedicatedKeyBase64: validKey,
++      }),
++    ).toThrow(/STOP_NO_WRITE_FREEZE/);
++  });
++
++  it('fails explicitly on OWNER_ADMIN_TOKEN_HASH invalidation failure and exposes re-bootstrap guidance', async () => {
++    await expect(
++      invalidateAdminTokenFailClosed(async () => {
++        throw new Error('Cloudflare Worker secret put returned 500');
++      }),
++    ).rejects.toThrow(/ADMIN_TOKEN_INVALIDATION_FAILED.*wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging/s);
++
++    let capturedHash = '';
++    const ok = await invalidateAdminTokenFailClosed(async (hashHex) => {
++      capturedHash = hashHex;
++    });
++    expect(capturedHash).toMatch(/^[0-9a-f]{64}$/);
++    expect(ok).toEqual({
++      status: 'INVALIDATED',
++      randomizedHashApplied: true,
++      previousOwnerTokenDisabled: true,
++    });
++  });
++
++  it('verifies Job A read-only token scope vs environment-scoped write token in workflow YAML', async () => {
++    const fsMod = 'node:fs/promises';
++    const fs = (await import(fsMod)) as { readFile(p: URL, enc: 'utf8'): Promise<string> };
++    const wfPath = new URL('../../.github/workflows/phase1b-staging-verify.yml', import.meta.url);
++    const workflowYaml = await fs.readFile(wfPath, 'utf8');
++
++    expect(() => auditWorkflowSecurityPolicy(workflowYaml)).not.toThrow();
++
++    const unsafeJobAYaml = workflowYaml.replace(
++      'secrets.CLOUDFLARE_READONLY_API_TOKEN',
++      'secrets.CLOUDFLARE_STAGING_WRITE_API_TOKEN',
++    );
++    expect(() => auditWorkflowSecurityPolicy(unsafeJobAYaml)).toThrow(/JOB_A_SECRET_SCOPE_VIOLATION/i);
++
++    const failOpenYaml = `${workflowYaml}\n          pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging || true\n`;
++    expect(() => auditWorkflowSecurityPolicy(failOpenYaml)).toThrow(/WORKFLOW_FAIL_OPEN_VIOLATION/i);
++  });
++
++  it('preserves and restores every field of a pre-existing synthetic 1999-12-10 budget row without blind deletion', async () => {
++    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const d1 = createSqliteD1Executor(bundle);
++    const client = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: createAppTransport(app, bundle),
++      minIntervalMs: 0,
++    });
++
++    bundle.db.db.exec(`
++      UPDATE settings SET value_json = '500' WHERE key = 'admin.default_rate_limit_per_min';
++      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
++      VALUES ('1999-12-10', 5, 42, 44, 75, 999123456);
++    `);
++    installStagingMockResponses(mockFetch);
++
++    await runJobED1BudgetTests(client, d1, {
++      mockBaseUrl: 'https://mock.relaynest.test',
++      isolatedStagingConfirmed: true,
++    });
++
++    const restored1999 = bundle.db.db
++      .prepare('SELECT utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at FROM d1_write_budget_daily WHERE utc_date = ?;')
++      .get('1999-12-10') as Record<string, unknown>;
++    expect(restored1999).toEqual({
++      utc_date: '1999-12-10',
++      reserved_writes: 5,
++      observed_writes: 42,
++      estimated_writes: 44,
++      highest_stage_alert: 75,
++      updated_at: 999123456,
++    });
++  });
++
++  it('refuses to overwrite concurrent legitimate today budget writes during cleanup', async () => {
++    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const d1 = createSqliteD1Executor(bundle);
++    const client = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: createAppTransport(app, bundle),
++      minIntervalMs: 0,
++    });
++    const todayUtc = new Date().toISOString().slice(0, 10);
++
++    bundle.db.db.exec(`
++      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
++      VALUES ('${todayUtc}', 0, 10, 10, 0, 1000);
++    `);
++
++    const tracker = new CleanupTracker(client, d1, { jobName: 'e' });
++    await tracker.snapshotTodayBudget(todayUtc);
++    tracker.setExpectedTodayObservedAtRestore(199);
++
++    // Simulate legitimate concurrent gateway request arriving outside tracked harness requests
++    bundle.db.db.exec(`
++      INSERT INTO gateway_clients (id, label, key_prefix, key_last4, key_hash, enabled, created_at)
++      VALUES ('legit_client_concurrent', 'Legit', 'rn_leg', 'leg1', 'hash_leg_1', 1, 2000);
++      INSERT INTO gateway_requests (id, client_id, model_requested, model_resolved, status, http_status, attempts, error_code, duration_ms, created_at)
++      VALUES ('legit_req_concurrent', 'legit_client_concurrent', 'auto', 'auto', 'success', 200, 1, NULL, 25, 2000);
++      UPDATE d1_write_budget_daily SET observed_writes = 250, estimated_writes = 250 WHERE utc_date = '${todayUtc}';
++    `);
++
++    await expect(tracker.cleanupAll()).rejects.toThrow(/CONCURRENT_BUDGET_WRITES_DETECTED/);
++    const afterRow = bundle.db.db
++      .prepare(`SELECT observed_writes FROM d1_write_budget_daily WHERE utc_date = '${todayUtc}';`)
++      .get() as { observed_writes: number };
++    expect(afterRow.observed_writes).toBe(250);
++  });
++
++  it('detects abrupt-cancellation incomplete runs, preserves evidence first, requires owner auth, and never deletes by probe prefix', async () => {
++    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const d1 = createSqliteD1Executor(bundle);
++    const client = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: createAppTransport(app, bundle),
++      minIntervalMs: 0,
++    });
++
++    // Seed an unrelated row carrying a probe-like _p1b_ prefix that MUST NOT be deleted during recovery
++    bundle.db.db.exec(`
++      INSERT INTO gateway_clients (id, label, key_prefix, key_last4, key_hash, enabled, created_at)
++      VALUES ('key_p1b_unrelated_keep', 'Unrelated Keep', 'rn_unr', 'keep', 'hash_unr_keep', 1, 1000);
++      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
++      VALUES ('1999-12-10', 1, 9, 9, 0, 555555);
++    `);
++
++    // Simulate a run that recorded its journal & created resources, then died on SIGKILL before cleanup
++    const crashedTracker = new CleanupTracker(client, d1, {
++      runId: 'p1b_run_sigkill_99',
++      jobName: 'e',
++    });
++    await crashedTracker.snapshotSyntheticBudgetDate('1999-12-10');
++    const provRes = await client.admin('POST', '/admin/v1/providers', {
++      name: 'CrashedProbeProvider',
++      base_url: 'https://api.example.com/v1',
++      adapter_type: 'openai_compatible',
++      auth_type: 'bearer',
++    });
++    const crashedProvId = String((provRes.json?.data as Record<string, unknown>).id);
++    crashedTracker.providerIds.add(crashedProvId);
++    bundle.db.db.exec(`
++      UPDATE d1_write_budget_daily SET reserved_writes = 99, observed_writes = 77 WHERE utc_date = '1999-12-10';
++    `);
++    await crashedTracker.flushJournal('staging.verify.in_progress');
++
++    // Preflight detects incomplete run and blocks new verification runs
++    const incomplete = await detectIncompleteRuns(d1);
++    expect(incomplete.map((r) => r.runId)).toEqual(['p1b_run_sigkill_99']);
++    await expect(verifyLiveStagingPreflightGate(client, d1)).rejects.toThrow(
++      /INCOMPLETE_STAGING_RUNS_DETECTED/,
++    );
++
++    // Recovery refuses without explicit owner authorization
++    await expect(
++      recoverIncompleteRun(client, d1, {
++        targetRunId: 'p1b_run_sigkill_99',
++        ownerAuthorized: false,
++        preserveEvidence: () => {},
++      }),
++    ).rejects.toThrow(/RECOVERY_UNAUTHORIZED/);
++
++    let capturedEvidence: RecoveryEvidenceBundle | null = null;
++    await recoverIncompleteRun(client, d1, {
++      targetRunId: 'p1b_run_sigkill_99',
++      ownerAuthorized: true,
++      preserveEvidence: (evidence) => {
++        capturedEvidence = evidence;
++        // Evidence MUST capture live rows BEFORE cleanup removes them
++        expect(evidence.liveRows.providers.some((p) => p.id === crashedProvId)).toBe(true);
++      },
++    });
++
++    expect(capturedEvidence).not.toBeNull();
++    expect(tableCount(bundle, 'providers')).toBe(0);
++    // Unrelated _p1b_-prefixed row MUST remain completely untouched
++    const keptRow = bundle.db.db
++      .prepare(`SELECT id FROM gateway_clients WHERE id = 'key_p1b_unrelated_keep';`)
++      .get();
++    expect(keptRow).toEqual({ id: 'key_p1b_unrelated_keep' });
++    // Pre-existing 1999-12-10 row restored identically
++    const restored1999 = bundle.db.db
++      .prepare(`SELECT reserved_writes, observed_writes, updated_at FROM d1_write_budget_daily WHERE utc_date = '1999-12-10';`)
++      .get();
++    expect(restored1999).toEqual({ reserved_writes: 1, observed_writes: 9, updated_at: 555555 });
++    expect(await detectIncompleteRuns(d1)).toEqual([]);
++  });
++
++  it('fails closed on harness fetch failure, untracked files, executable modes, and runtime diffs', () => {
++    const backendSha = '05890f7f34627d567445b689896aa5eb5e1e4243';
++    const harnessSha = 'a'.repeat(40);
++    const validBase = {
++      expectedBackendSha: backendSha,
++      expectedHarnessSha: harnessSha,
++      actualBackendSha: backendSha,
++      actualHarnessSha: harnessSha,
++      fetchBackendExitCode: 0,
++      fetchHarnessExitCode: 0,
++      isAncestorOfHarnessBranch: true,
++      isDescendantOfBackendMain: true,
++      untrackedFiles: [],
++      changedEntries: [
++        { status: 'A', mode: '100644', path: '.github/workflows/phase1b-staging-verify.yml' },
++      ],
++    };
++
++    expect(() => verifyHarnessCheckoutScope(validBase)).not.toThrow();
++    expect(() => verifyHarnessCheckoutScope({ ...validBase, fetchBackendExitCode: 128 })).toThrow(
++      /HARNESS_FETCH_FAILED/,
++    );
++    expect(() => verifyHarnessCheckoutScope({ ...validBase, fetchHarnessExitCode: 1 })).toThrow(
++      /HARNESS_FETCH_FAILED/,
++    );
++    expect(() =>
++      verifyHarnessCheckoutScope({ ...validBase, untrackedFiles: ['evil.sh'] }),
++    ).toThrow(/UNTRACKED_FILES_DETECTED/);
++    expect(() =>
++      verifyHarnessCheckoutScope({
++        ...validBase,
++        changedEntries: [{ status: 'A', mode: '100755', path: 'backend/scripts/phase1b-staging/cli.ts' }],
++      }),
++    ).toThrow(/DISALLOWED_FILE_MODE/);
++    expect(() =>
++      verifyHarnessCheckoutScope({
++        ...validBase,
++        changedEntries: [{ status: 'M', mode: '100644', path: 'backend/src/index.ts' }],
++      }),
++    ).toThrow(/FROZEN_SOURCE_VIOLATION/);
++  });
++
++  it('detects stale published workflow YAML relative to canonical workflow', async () => {
++    const fsMod = 'node:fs/promises';
++    const fs = (await import(fsMod)) as { readFile(p: URL, enc: 'utf8'): Promise<string> };
++    const wfPath = new URL('../../.github/workflows/phase1b-staging-verify.yml', import.meta.url);
++    const canonical = await fs.readFile(wfPath, 'utf8');
++
++    const ok = await verifyWorkflowArtifactConsistency({
++      workflowText: canonical,
++      publishedWorkflowText: canonical,
++    });
++    expect(ok.sha256).toMatch(/^[0-9a-f]{64}$/);
++    expect(ok.bytes).toBeGreaterThan(10_000);
++
++    const staleDraft = canonical.split('\n').slice(0, 475).join('\n');
++    await expect(
++      verifyWorkflowArtifactConsistency({
++        workflowText: canonical,
++        publishedWorkflowText: staleDraft,
++        expectedSha256: ok.sha256,
++        expectedByteLength: ok.bytes,
++      }),
++    ).rejects.toThrow(/STALE_WORKFLOW_ARTIFACT/);
 +  });
 +});

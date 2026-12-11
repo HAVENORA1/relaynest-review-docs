@@ -9,12 +9,14 @@ Public, documentation-only repository for external AI & owner verification of Re
 
 ## Phase 1B Review Package (`2026-12-11`) — Priority Links
 
-1. **Phase 1B Staging Harness Implementation Report (`verify/phase-1b-staging-harness` @ `4f97acb3` / report `c79af3a9`, `61/61` local tests PASS):**
-   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md
-2. **Phase 1B Hardened Workflow YAML (`.github/workflows/phase1b-staging-verify.yml`, fail-closed + dual-checkout):**
+1. **Phase 1B Final Review Correction Report (`verify/phase-1b-staging-harness` @ `1eea6de6` / report `4cc216de`, `70/70` local tests PASS):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md
+2. **Phase 1B Hardened Workflow YAML (`.github/workflows/phase1b-staging-verify.yml`, `1386` lines / `64431` bytes, `sha256` `2a95ae8f7c5edd4c77217a073cc69a7bb33cb0f7f2edf6e3ac375f95d1632545`):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/phase1b-staging-verify.yml
-3. **Phase 1B Staging Harness Unified Patch (`05890f7f` -> `4f97acb3`: workflow, TS scripts C/D/E, 8 Vitest regression tests):**
+3. **Phase 1B Staging Harness Unified Patch (`05890f7f` -> `1eea6de6`: workflow, CLI, safety, common, Jobs C/D/E scripts, 17 harness Vitest tests):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/phase1b_staging_harness_05890f7f.patch
+4. **Phase 1B Initial Staging Harness Implementation Report (`4f97acb3`, earlier iteration):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md
 4. **Phase 1B Dedicated Staging Workflow Design & Safety Review (Previous Design Verdict):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_WORKFLOW_DESIGN_REVIEW.md
 5. **Phase 1B Staging Preflight Audit & Test Plan (`NOT VERIFIED — INSUFFICIENT ACCESS` locally; test plan & blockers):**
