@@ -7,6 +7,15 @@ Public, documentation-only repository for external AI & owner verification of Re
   - Backend: `HAVENORA1/RelayNest` (`main` `857a37aa4b87e1cd3464d48f61ca617ebcfd3fca`)
   - Mobile (Private): `HAVENORA1/Tikala` (`main` `8e9979af99308d2d123fa9ed6cb1a96627a9fc31`, Flutter source `3c0123808dd15e8a34b7328fc5ee1b2db7e05930`)
 
+## Phase 1B Review Package (`2026-12-11`) — Priority Links
+
+1. **Phase 1B Completion Report (Full Report + Exact `git diff` vs `857a37aa`):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_COMPLETION_REPORT.md
+2. **Phase 1B Concise Summary (Root Causes, Fixes, Tests, Stage 0–4 Compatibility):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_SUMMARY.md
+3. **Phase 1B Standalone Unified Patch (`857a37aa` -> `fix/phase-1b-backend-correctness`):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/phase1b_857a37aa.patch
+
 ## Phase 0 Review Package (`2026-12-11`) — Priority Links
 
 1. **Phase 0 Completion Report (Start Here for Phase 0 Verdict):**
