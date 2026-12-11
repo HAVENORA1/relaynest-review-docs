@@ -9,11 +9,13 @@ Public, documentation-only repository for external AI & owner verification of Re
 
 ## Phase 1B Review Package (`2026-12-11`) — Priority Links
 
-1. **Phase 1B Completion Report (Full Report + Exact `git diff` vs `857a37aa`):**
+1. **Phase 1B CI Verification Report (Commit `9ee97ae0`, CI Run `48764910233` PASS):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_CI_VERIFICATION_REPORT.md
+2. **Phase 1B Completion Report (Full Report + Exact `git diff` vs `857a37aa`):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_COMPLETION_REPORT.md
-2. **Phase 1B Concise Summary (Root Causes, Fixes, Tests, Stage 0–4 Compatibility):**
+3. **Phase 1B Concise Summary (Root Causes, Fixes, Tests, Stage 0–4 Compatibility):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_SUMMARY.md
-3. **Phase 1B Standalone Unified Patch (`857a37aa` -> `fix/phase-1b-backend-correctness`):**
+4. **Phase 1B Standalone Unified Patch (`857a37aa` -> `fix/phase-1b-backend-correctness`):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/phase1b_857a37aa.patch
 
 ## Phase 0 Review Package (`2026-12-11`) — Priority Links
