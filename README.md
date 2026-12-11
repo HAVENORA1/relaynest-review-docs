@@ -9,7 +9,9 @@ Public, documentation-only repository for external AI & owner verification of Re
 
 ## Phase 1B Review Package (`2026-12-11`) — Priority Links
 
-1. **Phase 1B Merge Verification Report (Merged `main` `05890f7f`, CI Run `48766112247` PASS):**
+1. **Phase 1B Staging Preflight Audit & Test Plan (`NOT VERIFIED — INSUFFICIENT ACCESS` locally; test plan & blockers):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_PREFLIGHT_AUDIT.md
+2. **Phase 1B Merge Verification Report (Merged `main` `05890f7f`, CI Run `48766112247` PASS):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_MERGE_VERIFICATION_REPORT.md
 2. **Phase 1B CI Verification Report (Feature Branch `9ee97ae0`, CI Run `48764910233` PASS):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_CI_VERIFICATION_REPORT.md
