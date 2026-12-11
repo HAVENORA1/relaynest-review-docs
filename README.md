@@ -1,19 +1,41 @@
 # RelayNest Review Docs (`docs-only`)
 
-Public, documentation-only repository for sharing RelayNest technical audits, architecture reviews, and verification reports with external reviewers (`raw.githubusercontent.com` plain-text links without `robots.txt` `/raw/` restrictions).
+Public, documentation-only repository for external AI & owner verification of RelayNest (`raw.githubusercontent.com` plain-text URLs with zero `robots.txt` block).
 
-- **Scope:** Documentation & audit reports only (**zero secrets, tokens, credentials, or private source code**).
-- **Audited Codebases:**
-  - `HAVENORA1/RelayNest` (`main`: `857a37aa4b87e1cd3464d48f61ca617ebcfd3fca`)
-  - `HAVENORA1/Tikala` (`main`: `8e9979af99308d2d123fa9ed6cb1a96627a9fc31`, Flutter source: `3c0123808dd15e8a34b7328fc5ee1b2db7e05930`)
+- **Scope:** Documentation & audit reports only (**zero secrets, tokens, private source code, or binaries**).
+- **Source Repositories (Separate Dual-Repo Architecture):**
+  - Backend: `HAVENORA1/RelayNest` (`main` `857a37aa4b87e1cd3464d48f61ca617ebcfd3fca`)
+  - Mobile (Private): `HAVENORA1/Tikala` (`main` `8e9979af99308d2d123fa9ed6cb1a96627a9fc31`, Flutter source `3c0123808dd15e8a34b7328fc5ee1b2db7e05930`)
 
-## Current Package — Complete Project Audit (`2026-12-11`)
+## Phase 0 Review Package (`2026-12-11`) — Priority Links
 
-1. **Audit Index & Reading Order:**
-   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/docs/audit/README.md
-2. **Master Progress Ledger (Start Here):**
-   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/docs/audit/RELAYNEST_MASTER_PROGRESS.md
-3. **Full 13-Section Project Audit & Feature Matrix:**
-   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/docs/audit/RELAYNEST_FULL_PROJECT_AUDIT.md
-4. **Phased Next Implementation Plan & Production Gates:**
-   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/docs/audit/RELAYNEST_NEXT_IMPLEMENTATION_PLAN.md
+1. **Phase 0 Completion Report (Start Here for Phase 0 Verdict):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PHASE_0_COMPLETION_REPORT.md
+2. **Account Architecture Phase A Design (Renumbered `0005_accounts.sql` + D1 Guard Reconciliation):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md
+3. **API Contract (`docs/03-api-contract.md` w/ Confirmed §7.4 Envelopes):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/docs/03-api-contract.md
+4. **Updated Progress & Verification Status:**
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PROGRESS.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/VERIFICATION_STATUS.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/README.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/HANDOFF.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PROJECT_CONTEXT.md
+5. **Updated Audit Documents (`docs/audit/`):**
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/docs/audit/README.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/docs/audit/RELAYNEST_MASTER_PROGRESS.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/docs/audit/RELAYNEST_FULL_PROJECT_AUDIT.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/docs/audit/RELAYNEST_NEXT_IMPLEMENTATION_PLAN.md
+6. **Updated Phase A / Phase 3 Alignment & Prototype Docs:**
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PHASE_A_DESIGN_CORRECTION_REPORT.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PHASE_A_REVISION_6_FINAL_CHANGELOG.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PHASE_A_REVISION_6_VALIDATION_REPORT.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PHASE_A_SQLITE_PROTOTYPE_TEST.sql
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PHASE_A_SQLITE_PROTOTYPE_TEST_REPORT.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PHASE_A_REVISION_3_VALIDATION_REPORT.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PHASE_A_REVISION_4_VALIDATION_REPORT.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/MASTER_PROMPT_V2_GAP_ALIGNMENT_AUDIT.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PHASE_3_API_CONTRACT.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PHASE_3_BACKEND_GAP_ANALYSIS.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PHASE_3_FLUTTER_IMPLEMENTATION_PLAN.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-0/PHASE_3_REPOSITORY_INSPECTION.md

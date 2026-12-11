@@ -1,76 +1,65 @@
 # RelayNest — Next Implementation Plan & Dependency Roadmap
 
-- **Plan Date:** 2026-12-11
-- **Status:** **PROPOSED FOR OWNER APPROVAL** (Zero code edits, migrations, commits, pushes, or deployments executed.)
+- **Plan Date:** 2026-12-11 *(Updated for Phase 0 Completion & Locked Owner Sequence)*
+- **Status:** **PHASE 0 COMPLETE (Docs Only — Awaiting Owner Diff Confirmation & Phase 1B Approval; Zero runtime code edits, migrations, commits, pushes, or deployments executed.)**
 
 ---
 
 ## 1. Current Technical Baseline
 
 - **Backend (`HAVENORA1/RelayNest`, `main` `857a37aa4b87e1cd3464d48f61ca617ebcfd3fca`):**
-  - Migrations `0001`–`0004` (`18` tables), Hono API (`/health`, `/v1/*`, `/admin/v1/*`), 6 adapters, AES-256-GCM credentials, SSRF guards, atomic D1/edge rate limits, and D1 Daily Write Budget Guard (`TrackedD1Database` + `.first()` delegation + conservative `.batch()` rollback/ambiguous error handling).
+  - Migrations `0001`–`0004` (`18` tables incl. `0004_d1_write_budget.sql`), Hono API (`/health`, `/v1/*`, `/admin/v1/*`), 6 adapters, AES-256-GCM credentials, SSRF guards, atomic D1/edge rate limits, and D1 Daily Write Budget Guard (`TrackedD1Database` + `.first()` delegation + conservative `.batch()` rollback/ambiguous error handling; `accountsSchemaActive` currently `false`).
   - CI Run `48750851533`: `pnpm typecheck` PASS, `48/48` Node PASS, `4/4` `workerd` PASS, `wrangler deploy --dry-run` PASS (`576.90 KiB`).
 - **Mobile (`HAVENORA1/Tikala`, `main` `8e9979af99308d2d123fa9ed6cb1a96627a9fc31` / code `3c0123808dd15e8a34b7328fc5ee1b2db7e05930`):**
   - Stages 0–4 + Safety Follow-Up complete (`ConnectScreen`, `DashboardScreen`, `ApiKeysScreen`, `ProvidersScreen`/`CredentialsScreen`, Keystore storage, `FLAG_SECURE` bridge, async-safe clipboard clearing).
-  - CI Run `48562247495`: Flutter `3.50.2`, `flutter analyze --fatal-infos` (`0` issues), `111/111` tests PASS, `app-debug.apk` built. Stages 5–7 not started; release signing unconfigured.
-- **Local Design Work:** Approved/revised Revision 6 design (`ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md`) lives on local disk only (`NOT` in either GitHub repo).
+  - CI Run `48562247495`: Flutter `3.50.2`, `flutter analyze --fatal-infos` (`0` issues), `111/111` tests PASS, `app-debug.apk` built. Stages 5–7 **NOT STARTED**; release signing unconfigured.
+- **Public Audit Docs (`HAVENORA1/relaynest-review-docs`, `main` `86a4f0dd41147dee5d9992a177e520d34d0db26f`):** Mirrors `docs/audit/` cleanly.
+- **Account Architecture (`0005_accounts.sql`):** **DESIGN ONLY (`NOT CREATED`)** — Revision 6 + Phase 0 Reconciliation (`ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md`).
+- **Production Environment:** **NOT PROVISIONED AND NOT DEPLOYED.**
 
 ---
 
-## 2. Immediate Blockers
+## 2. Immediate Blockers & Remaining Prerequisites
 
-1. **`0004` Migration Filename Collision:** `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` targets `0004_accounts.sql`, while `0004_d1_write_budget.sql` now occupies slot `0004` on `HAVENORA1/RelayNest` `main` (`857a37aa`).
-2. **Two-Repo Split & Contradictory Docs:** Backend (`HAVENORA1/RelayNest`) and Mobile (`HAVENORA1/Tikala`) live in separate repos with outdated `PROGRESS.md` / `README.md` / `HANDOFF.md` files, while Phase A docs + `verify-staging-d1-budget.ts` are local-only.
-3. **Owner Order Decision Needed:** Must confirm whether Account Architecture (`0005_accounts.sql`, Phases B–H) runs **before** Mobile Stages 5–7 or **after** (to avoid building and rewriting Stage 5–6 Model/Usage/Backup UI twice).
-4. **Backend `?since=` Bug & Integration Gaps:** `GET /admin/v1/usage/summary` ignores `?since=` for `provider`/`credential`/`day`; `generic_http` `/test` breaks health on backend; strict `< created_at` cursor skips millisecond ties; prod `wrangler.toml` holds `0000...` IDs.
+1. *(Resolved in Design by Phase 0):* `0004_accounts.sql` renumbered to **`0005_accounts.sql`** (`DESIGN ONLY — NOT CREATED`), and Rev 6 vs `0004_d1_write_budget.sql` (`d1-write-accounting.ts`) differences documented cleanly without changing code.
+2. **Backend `?since=` Bug & Integration Gaps (Phase 1B Next):** `GET /admin/v1/usage/summary` ignores `?since=` for `provider`/`credential`/`day`; `generic_http` `/test` degrades health on backend; strict `< created_at` cursor skips millisecond ties; prod `wrangler.toml` holds `0000...` IDs.
+3. **Uncommitted Phase 0 Doc Edits:** Dual-repo docs synced locally (`PHASE_0_COMPLETION_REPORT.md` + updated root/Phase A/`03-api-contract`/`audit` docs) await owner diff confirmation before pushing to `HAVENORA1/RelayNest`, `HAVENORA1/Tikala`, and `HAVENORA1/relaynest-review-docs`.
 
 ---
 
 ## 3. Recommended Next Task
 
-**Phase 0 — Repository Consolidation, Documentation Sync & `0005_accounts.sql` Renumbering** (no runtime code changes or deployments).
+**Phase 1B — Targeted Backend Correctness Fixes & Admin API Readiness** *(following Phase 0 completion & owner approval)*.
 
 ---
 
-## 4. Why This Task Must Come First
+## 4. Why This Task Must Come Next
 
-1. Prevents writing `0004_accounts.sql` atop `0004_d1_write_budget.sql`, which would corrupt D1 migration ordering or fail CI.
-2. Establishes one canonical source of truth for commits, API contracts, backend baseline (`857a37aa`), and mobile baseline (`8e9979af`), ending accidental edits against `67a99b8b` docs or unsynced local repos.
-3. Unblocks clean CI pipelines across both `backend/` and `mobile/` while locking the owner's decision on Account Architecture vs Mobile Stages 5–7 ordering.
+1. Fixes real data correctness bugs (`?since=`, strict `<` cursor ties, destructive `generic_http` `/test`) before Phase 2A builds Account Architecture atop those repositories/services and before Flutter Stages 5–7 consume them.
+2. Completes additive admin endpoints (`GET /admin/v1/requests`, `PATCH /admin/v1/keys/:id`, `POST /admin/v1/providers/:id/reset-health`, `last_failure_at`, `worker_subrequests_daily`) cleanly once so Stages 5–7 need no backend retrofit.
+3. Preserves `Phase 0 -> Phase 1B -> Phase 2A (0005_accounts.sql) -> Phase 3 (Stages 5–7)` dependency order approved by the owner.
 
 ---
 
-## 5. Dependencies Overview
+## 5. Dependencies Overview *(Owner-Approved Locked Order)*
 
 ```
-Phase 0 (Repo Sync + Docs + 0005 Renumber + Order Decision)
-   ├──> Phase 1B (Targeted Backend Bug Fixes & Admin API Parity)
-   │        └──> [Branch A if Multi-Account First]: Phase 2A (Account Architecture 0005_accounts.sql, Phases B–H)
-   │                   └──> Phase 3 (Mobile Stages 5, 6, 7 — with Account UI)
-   │        └──> [Branch B if MVP App First]: Phase 3 (Mobile Stages 5, 6, 7 — Provider->Credential)
-   │                   └──> Phase 2A (Optional Post-MVP Account Architecture 0005)
-   └──> Phase 4 (Staging Re-Verification w/ Real AI Keys + Release Signing + Physical Device E2E)
-              └──> Phase 5 (Production Provisioning & Deployment — SEPARATE EXPLICIT APPROVAL GATE)
+Phase 0 (COMPLETE: Dual-Repo Sync Verified + Docs Aligned + 0005 Renumber + Contract Notes)
+   └──> Phase 1B (Targeted Backend Bug Fixes & Admin API Readiness)
+            └──> Phase 2A (Account Architecture 0005_accounts.sql, Phases B–H + d1-write-accounting Reconciliation)
+                     └──> Phase 3 (Flutter Stages 5, 6, 7 — Account-Aware UI + Full Control Plane)
+                              └──> Phase 4 (Staging Re-Verification w/ Real AI Keys + Release Signing + Physical Device E2E)
+                                         └──> Phase 5 (Production Provisioning & Deployment — SEPARATE EXPLICIT APPROVAL GATE)
 ```
 
 ---
 
 ## 6. Implementation Phases (Detailed Specification)
 
-### Phase 0 — Repository Synchronization, Docs Alignment & Migration Renumbering
-- **Objective:** Eliminate two-repo drift, align docs with `857a37aa` / `8e9979af`, commit approved Phase A & audit artifacts cleanly, and resolve the `0004` -> `0005` migration collision.
-- **Exact tasks:**
-  1. Execute owner's repo topology choice (consolidate `mobile/` into `HAVENORA1/RelayNest` or formally cross-link synced sibling repos + align local `/projects/relaynest` remote/branch).
-  2. Update stale `README.md`, `HANDOFF.md`, `PROJECT_CONTEXT.md`, `PROGRESS.md`, and `VERIFICATION_STATUS.md` in version control without touching `docs/00-master-spec.md`.
-  3. Update `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` (and Phase A validation docs) to renumber `0004_accounts.sql` -> `0005_accounts.sql` and reconcile its write-budget baselines against committed `0004_d1_write_budget.sql` (`857a37aa`).
-  4. Document `PHASE_3_BACKEND_GAP_ANALYSIS.md` response envelope confirmations (`docs/03-api-contract.md` vs actual `/usage/events`, `/alerts`, `/session`, `/dashboard`).
-- **Expected source files:** `README.md`, `HANDOFF.md`, `PROJECT_CONTEXT.md`, `PROGRESS.md`, `VERIFICATION_STATUS.md`, `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md`, `docs/03-api-contract.md`, `docs/audit/*`.
-- **Dependencies:** Owner decision on monorepo vs dual-repo and `docs/03-api-contract.md` resolution.
-- **Acceptance criteria:** Zero conflicting phase claims; `0005_accounts.sql` referenced consistently; `backend/` tests (`48/48`, `4/4` `workerd`) and `mobile/` CI (`111/111`, `0` analyzer issues) unaffected.
-- **Required tests:** Run `sha256sum docs/00-master-spec.md` (`cd563628...`), confirm zero unintended code diffs.
-- **Risks:** Merging unrelated local temp artifacts (e.g., `verify-staging-d1-budget.ts` or `.zip` binaries) accidentally into `main`.
-- **Rollback considerations:** Pure documentation/branch revert via `git revert` with zero schema or runtime impact.
-- **Owner approval required:** **Yes** (required to choose repo layout, confirm `0005` renumber, and authorize commits/pushes).
+### Phase 0 — Repository Synchronization, Docs Alignment & Migration Renumbering *(COMPLETE — `2026-12-11`)*
+- **Objective:** Keep separate dual repositories (`HAVENORA1/RelayNest` + `HAVENORA1/Tikala`) and local workspace intact, align stale docs with `857a37aa` / `8e9979af` (`3c012380`) / `86a4f0dd`, renumber `0004_accounts.sql` -> `0005_accounts.sql` (`NOT CREATED`), reconcile Rev 6 with committed `0004_d1_write_budget.sql` & `d1-write-accounting.ts`, and verify API envelopes.
+- **Completed Deliverables:** `PHASE_0_COMPLETION_REPORT.md`, renumbered Phase A & Phase 3 docs (`0005_accounts.sql`), reconciled `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` (`§§2.4, 5.5`), aligned `docs/03-api-contract.md` (§7.4), aligned `README.md`, `HANDOFF.md`, `PROJECT_CONTEXT.md`, `PROGRESS.md`, `VERIFICATION_STATUS.md`, and aligned `docs/audit/*`. Zero runtime code or SQL migrations altered; `docs/00-master-spec.md` SHA-256 unchanged (`cd563628...`).
+- **Owner Approval Gate Remaining:** Confirm final Phase 0 diff prior to any `git commit` / `git push`, then authorize **Phase 1B**.
 
 ---
 
@@ -97,9 +86,9 @@ Phase 0 (Repo Sync + Docs + 0005 Renumber + Order Decision)
   1. Create `backend/migrations/0005_accounts.sql`: `accounts` table (`half_open_probe_token`, `half_open_probe_expires_at`), rebuild `credentials` with `ON DELETE RESTRICT` + composite `(account_id, provider_id)` FK + 1:1 synthetic legacy backfill `acct_leg_<credId>`, add `models.eligibility_mode` (`all_accounts` | `selected_accounts`) + `model_account_eligibility` + SQLite triggers guarding zero-account / cross-provider invariants, add `account_id`/`account_bucket` attribution columns on `usage_events`, `usage_daily`, and `quota_snapshots`.
   2. Implement `AccountsRepository`, `AccountsService`, `/admin/v1/accounts*`, atomic account deletion/reassignment within same provider, and `PATCH /admin/v1/routing` support for `max_per_provider_attempts: 1..5` (default kept `1`).
   3. Implement Account-level atomic circuit breaker + single-Worker half-open probe leases (`FallbackService` / `ExecutionService`), Account-first round-robin, and matching `listPublicModels` vs `resolveCandidates` eligible credential+account checks + KV invalidations.
-  4. Flip `accountsSchemaActive: true` in `d1-write-accounting.ts` & `WriteBudgetService` calls so D1 budget reservations account accurately for `0005` secondary indexes (`27` physical writes fail attempt max, etc.).
+  4. Reconcile `d1-write-accounting.ts` & `WriteBudgetService` atop committed `0004_d1_write_budget.sql` (resolve `winAttemptMax` `36` vs `38`, `N=0` `19` vs `12`, `Stage 98` SSE heartbeat reserve, `TABLE_INDEX_SPECS.model_account_eligibility`, shared `settings.listAll()` Metric A batching, and do **not** recreate `d1_write_budget_daily` inside `0005_accounts.sql`), then flip `accountsSchemaActive: true`.
 - **Expected source files:** `backend/migrations/0005_accounts.sql`, `backend/src/repositories/{accounts,credentials,models,routing,usage,providers}.repository.ts`, `backend/src/services/{accounts,credential,routing,fallback,execution,quota,usage,write-budget,backup}.service.ts`, `backend/src/routes/admin/{accounts,models,dashboard}.routes.ts`, `backend/src/utils/d1-write-accounting.ts`, `backend/tests/*`.
-- **Dependencies:** Phase 0 (`0005` renumber) + Phase 1B + explicit Revision 6 Phase A approval. *(Note: if Owner picks Option B in Step 1, this shifts cleanly after Phase 3.)*
+- **Dependencies:** Phase 0 (`0005` renumber) + Phase 1B + explicit Phase 2A authorization.
 - **Acceptance criteria:** Zero ciphertext corruption on `credentials` (`buildAad(providerId, credentialId)` unchanged); Account A failure isolates from Account B; concurrent half-open probe permits strictly 1 Worker lease; `selected_accounts` never left empty under concurrency; D1 write-budget telemetry passes under max attempts.
 - **Required tests:** Unit + concurrency integration tests (`node:sqlite`), `PHASE_A_SQLITE_PROTOTYPE_TEST` equivalence in `migrations.test.ts` + `workerd-smoke.test.ts`, and Staging D1 migration `0005` + batch/trigger test before merging to `main`.
 - **Risks:** Table rebuild on `credentials` in SQLite requires strict `FOREIGN KEY` ordering; irreversible schema migration without a reverse dump.
@@ -183,8 +172,8 @@ Phase 0 (Repo Sync + Docs + 0005 Renumber + Order Decision)
 
 ## 10. Backend–Mobile Integration
 
-- Validate Mobile Stages 5–7 DTOs against actual backend route responses (`{ data: { items, next_cursor } }`, array `/alerts`, `/dashboard` arrays, `MetricEnvelope` nullable values) rather than stale Phase 1 examples (`docs/03-api-contract.md`, `docs/07-monitoring.md`).
-- If Account Architecture (`0005`) executes first, update Stage 4 `Credentials` & Stage 5 `Models` UI/API client contracts cleanly to consume `/admin/v1/accounts*` and `account_id`.
+- Validate Mobile Stages 5–7 DTOs against actual backend route responses (`{ data: { items, next_cursor } }`, array `/alerts`, `/dashboard` arrays, `MetricEnvelope` nullable values; documented in `docs/03-api-contract.md` §7.4) rather than legacy Phase 1 placeholders (`docs/07-monitoring.md`).
+- Because **Phase 2A** (`0005_accounts.sql`) runs **before** Phase 3 per owner decision, update Stage 4 `Credentials` & Stage 5 `Models` UI/API client contracts to consume `/admin/v1/accounts*` and `account_id`.
 - Exercise live mobile app against deployed `relaynest-staging` (HTTPS) covering `401` logout/clear, `429` `Retry-After` banners, stale refresh recovery, and end-to-end provider -> model -> key -> inference visibility.
 
 ---

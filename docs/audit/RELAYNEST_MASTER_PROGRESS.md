@@ -1,6 +1,6 @@
 # RelayNest — Master Progress (Single Source of Truth)
 
-- **Audit Snapshot Date:** 2026-12-11
+- **Audit Snapshot Date:** 2026-12-11 *(Updated after Phase 0 Completion)*
 - **Rule Applied:** Zero percentage completion estimates. Implementation state is explicitly separated into **Code exists**, **Tests pass**, **Integration verified**, **Staging verified**, and **Production deployed**.
 
 ---
@@ -9,7 +9,7 @@
 
 - **Backend (`HAVENORA1/RelayNest`, `main`):** Phase 2 backend (`67a99b8b`) plus the D1 Daily Write Budget Guard (`0004_d1_write_budget.sql`, `.first()` direct read delegation, and `TrackedD1Database.batch()` conservative ambiguous-failure accounting) are merged into `main` at `857a37aa4b87e1cd3464d48f61ca617ebcfd3fca` and passing GitHub Actions CI (`48750851533`).
 - **Mobile (`HAVENORA1/Tikala`, `main`):** Flutter Android management application Stages 0–4 + Safety Follow-Up (`3c0123808dd15e8a34b7328fc5ee1b2db7e05930` / docs `8e9979af99308d2d123fa9ed6cb1a96627a9fc31`) pass static analysis, `111` mocked unit/widget tests, and debug APK compilation (`48562247495`). Stages 5–7 are not started. **No `mobile/` folder exists inside `HAVENORA1/RelayNest`.**
-- **Account Architecture Redesign (`Provider -> Account -> Credential`):** Exists on local disk only as Revision 6 design (`ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md`) targeting `0004_accounts.sql`, which now collides with `0004_d1_write_budget.sql`. Phases B–H have not started.
+- **Account Architecture Redesign (`Provider -> Account -> Credential`):** **DESIGN ONLY — NOT IMPLEMENTED (`0005_accounts.sql` NOT CREATED).** Phase 0 renumbered all local design/validation docs (`0004_accounts.sql` -> `0005_accounts.sql`) and documented committed `0004_d1_write_budget.sql` reconciliation findings (`ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md`). Queued in Phase 2A *after* Phase 1B and *before* Flutter Stages 5–7 per owner decision.
 - **Production Environment:** **NOT PROVISIONED and NOT DEPLOYED.**
 
 ---
@@ -20,8 +20,9 @@
 |---|---|---|---|---|
 | **`HAVENORA1/RelayNest`** | `main` | `857a37aa4b87e1cd3464d48f61ca617ebcfd3fca` | 2026-12-11 | Merge of `cf410ff3d126eef1bf68d2a03b9170e62485d6d4` (`fix/d1-write-budget-guard`) atop frozen `67a99b8b81f90b216b7928f7f19e963e81f54e03` (`tree` matches `cf410ff3`). Backend + Phase 1–2 docs only. |
 | **`HAVENORA1/RelayNest`** | `fix/d1-write-budget-guard` | `cf410ff3d126eef1bf68d2a03b9170e62485d6d4` | 2026-12-11 | Clean merged branch tip (`d370a9b6` cleanup/first + `cf410ff3` batch failure fix; CI Run `48749495249`). |
-| **`HAVENORA1/Tikala`** | `main` | `8e9979af99308d2d123fa9ed6cb1a96627a9fc31` | 2026-12-10 | Docs/manifest tip; latest Flutter source code commit is `3c0123808dd15e8a34b7328fc5ee1b2db7e05930` (`4eeccf02...` `mobile/` tree). |
-| **Local `/projects/relaynest`** | `master` | `26c1a137` *(uncommitted overlay)* | 2026-12-09 .. 2026-12-11 | Local disk tracks `HAVENORA1/Tikala` `26c1a137`, holds synced `backend/` + `mobile/` + unpushed `verify-staging-d1-budget.ts` + 19 local-only Phase A / Phase 2 / Verification files + `docs/audit/`. |
+| **`HAVENORA1/Tikala`** | `main` | `8e9979af99308d2d123fa9ed6cb1a96627a9fc31` | 2026-12-10 | Docs/manifest tip; latest Flutter source code commit is `3c0123808dd15e8a34b7328fc5ee1b2db7e05930` (`4eeccf02...` `mobile/` tree). Dual-repo separation kept. |
+| **`HAVENORA1/relaynest-review-docs`** | `main` | `86a4f0dd41147dee5d9992a177e520d34d0db26f` | 2026-12-11 | Public docs-only mirror holding audited `docs/audit/*.md` (zero secrets or runtime code). |
+| **Local Workspace** | `master` | `26c1a137` *(uncommitted overlay)* | 2026-12-09 .. 2026-12-11 | Real path: `/data/user/0/ai.antigem/files/home/projects/relaynest` (`/projects/relaynest` shorthand). Tracks `Tikala` `26c1a137`; preserves synced `backend/`, `mobile/`, unpushed `verify-staging-d1-budget.ts`, Phase A design docs (`0005_accounts.sql` design only), Phase 0 aligned root/audit docs, and `PHASE_0_COMPLETION_REPORT.md`. |
 
 ---
 
@@ -31,7 +32,8 @@
 2. **Phase 2 — Core Cloudflare Workers Backend (`67a99b8b`, `2026-12-09..2026-12-10`):** Approved baseline covering `0001..0003` migrations, `/v1/*`, `/admin/v1/*`, encryption, SSRF, routing, rate limits, staging Gate 1 & Gate 2.
 3. **D1 Daily Write Budget Guard Stabilization (`857a37aa`, `2026-12-11`):** `0004_d1_write_budget.sql`, atomic reservation/lease/heartbeat/reconcile/recovery, `.first()` delegation, ambiguous vs rollback `batch()` failure accounting, merged into `HAVENORA1/RelayNest` `main`.
 4. **Phase 3 Mobile Stages 0–4 (`3c012380` / `8e9979af`, `2026-12-10`):** Scaffold, Keystore connect/auth, Dashboard, API Keys (`rn_`) w/ `FLAG_SECURE` + clipboard cleanup, and Providers/Credentials/Quotas UI verified in CI (mocked APIs).
-5. **Phase A Account Architecture Design (`ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` Rev 6, `2026-12-11`):** Design-only document completed locally (awaiting `0005` renumber + implementation authorization).
+5. **Phase A Account Architecture Design (`ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` Rev 6 + Phase 0 Reconciliation, `2026-12-11`):** **DESIGN ONLY (`0005_accounts.sql` NOT CREATED)** — queued as Phase 2A before Flutter Stages 5–7.
+6. **Phase 0 Repository Sync Verification, Docs Alignment & `0005_accounts.sql` Renumbering (`2026-12-11`):** Verified zero runtime code/SQL diffs, confirmed dual-repo model (`HAVENORA1/RelayNest` + `HAVENORA1/Tikala`), created `HAVENORA1/relaynest-review-docs` (`86a4f0dd`), renumbered `0004_accounts.sql` -> `0005_accounts.sql`, reconciled `0004_d1_write_budget.sql` vs Rev 6, updated `docs/03-api-contract.md` §7.4 & root/audit docs, and produced `PHASE_0_COMPLETION_REPORT.md` (no commits/pushes made pending owner confirmation).
 
 ---
 
@@ -68,7 +70,7 @@
   - `0003_circuit_window.sql` (`providers.last_failure_at`)
   - `0004_d1_write_budget.sql` (`d1_write_budget_daily` + `d1_write_reservations` + `idx_d1_write_reservations_recover`)
 - **Verification:** `0001`–`0004` pass in `node:sqlite` and CI `workerd` (`48750851533`). Applied to Staging D1 (`relaynest-db-staging` `fa9d6e73...`) in Run `48744659575` (`3e516f7a`). Production D1 is unprovisioned (`0000...`).
-- **Pending Future Migration:** Account Architecture design (`0005_accounts.sql`, currently misnumbered `0004_accounts.sql` in local Phase A docs) — **NOT CREATED**.
+- **Pending Future Migration:** Account Architecture design (`0005_accounts.sql`, renumbered from `0004_accounts.sql` in Phase 0) — **DESIGN ONLY / NOT CREATED**.
 
 ---
 
@@ -126,7 +128,7 @@
 
 ## 13. Known Bugs
 
-1. **Migration Filename Collision (`P0`):** `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` specifies `0004_accounts.sql`, colliding with `backend/migrations/0004_d1_write_budget.sql` merged in `857a37aa`.
+1. **Migration Filename Collision (`RESOLVED IN DESIGN` — Phase 0):** Renumbered `0004_accounts.sql` -> `0005_accounts.sql` (`NOT CREATED`) across all Phase A & Phase 3 docs; documented Rev 6 vs committed `0004_d1_write_budget.sql` (`d1-write-accounting.ts`) reconciliation in `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` (`§§2.4, 5.5`). *(Unresolved runtime D1 accounting items remain flagged for Phase 2A before enabling `accountsSchemaActive`.)*
 2. **Silent `?since=` Ignored (`P1`):** `backend/src/repositories/usage.repository.ts:309-352` ignores `?since=` for `day`, `provider`, and `credential` summaries.
 3. **Destructive `/test` on `generic_http` & Transient Errors (`P2`):** `provider.service.ts:342-365` & `credential.service.ts:242-264` mark `generic_http` providers `degraded` / credentials `invalid` on `/test` (only guarded client-side in Flutter Stage 4 UI).
 4. **Pagination Tie Skip Risk (`P2`):** Strict `created_at < ?` in `usage.repository.ts:290` & `audit.repository.ts:38`.
@@ -145,9 +147,9 @@
 
 ## 15. Current Blockers
 
-1. Two-repo split (`HAVENORA1/RelayNest` vs `HAVENORA1/Tikala`) + 19 local uncommitted files (`ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md`, `PHASE_A_*`, `D1_WRITE_BUDGET_GUARD_VERIFICATION_REPORT.md`, unpushed staging script) causing conflicting `PROGRESS.md` & `README.md` status claims.
-2. Architectural sequencing decision needed: **Account Architecture (`0005_accounts.sql`, Phases B–H) before vs after Mobile Stages 5–7**.
-3. `0004` vs `0005` migration number conflict in Phase A docs.
+1. Local uncommitted workspace overlay (`/data/user/0/ai.antigem/files/home/projects/relaynest` has Phase 0 aligned docs + local-only `backend/scripts/verify-staging-d1-budget.ts` + `PHASE_0_COMPLETION_REPORT.md` awaiting owner commit confirmation for dual repos `HAVENORA1/RelayNest` & `HAVENORA1/Tikala`).
+2. Phase 1B backend fixes needed prior to Phase 2A / Stage 5–6 dependencies (`?since=` filter, `generic_http` `/test` guard, cursor ties).
+3. Unresolved D1 write-accounting reconciliation items between `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` Rev 6 and `d1-write-accounting.ts` (`166`/`188` vs `161`, `winAttemptMax` `36` vs `38`, `model_account_eligibility` index spec, unbatched settings reads) deferred to Phase 2A.
 4. No live upstream AI keys (`OpenRouter`/`Groq`/`Gemini`/`Cerebras`) or release keystore provisioned.
 
 ---
@@ -161,17 +163,22 @@
 
 ## 17. Next Authorized Development Step
 
-- **Currently Authorized:** Documentation/Audit only (stopping and awaiting owner approval per audit directive).
-- **Recommended Next Execution Step (pending approval):** Consolidate repository state & fix conflicting docs + renumber Phase A migration to `0005_accounts.sql`, then resolve whether to implement Account Architecture (`0005`) or Mobile Stages 5–7 next.
+- **Completed Now:** **Phase 0** (repository sync verification, local workspace classification, `0005_accounts.sql` renumber, D1 budget & API contract reconciliation, root/audit docs alignment, `PHASE_0_COMPLETION_REPORT.md` — stopping cleanly without committing/pushing).
+- **Recommended Next Execution Step (pending owner approval):** Review Phase 0 diff & authorize **Phase 1B — Targeted Backend Correctness Fixes** (`Phase 0 -> Phase 1B -> Phase 2A -> Phase 3 -> Phase 4 -> Phase 5`).
 
 ---
 
-## 18. Pending Owner Decisions
+## 18. Phase 0 Locked Decisions & Remaining Open Authorizations
 
-1. **Repo Consolidation:** Merge `HAVENORA1/Tikala` (`mobile/`) into `HAVENORA1/RelayNest` monorepo, or maintain two synced sibling repos with cross-referenced docs?
-2. **Implementation Order:** Execute **Account Architecture (`0005_accounts.sql`, Phases B–H)** *before* Flutter Stages 5–7 (avoids rewriting Stage 5/6 UI), or build Stages 5–7 on current `Provider -> Credential` schema first?
-3. **API Contract Cleanup Scope:** Authorize small backend fixes (`?since=`, `generic_http` test guard, composite cursor, `PATCH /keys/:id`, `GET /requests`, `POST /providers/:id/reset-health`) and clarify `docs/03-api-contract.md` vs actual response envelopes?
-4. **Live Testing & Release Prerequisites:** Provision staging test keys (`OpenRouter`/`Groq`/`Gemini`/`Cerebras` + optional `CF_ANALYTICS_TOKEN`) and Android release keystore when ready for E2E/hardware testing (production deploy remains separately gated).
+**Locked by Owner (`2026-12-11`):**
+1. **Dual-Repo Architecture Kept:** Maintain separate `HAVENORA1/RelayNest` (backend) and `HAVENORA1/Tikala` (mobile), plus `HAVENORA1/relaynest-review-docs` (public docs-only audit mirror); **do NOT create a monorepo**.
+2. **Local Workspace Kept:** Preserve `/data/user/0/ai.antigem/files/home/projects/relaynest` local files without deletion.
+3. **Locked Execution Order:** `Phase 0 -> Phase 1B (Backend fixes) -> Phase 2A (Account Architecture 0005_accounts.sql) -> Phase 3 (Flutter Stages 5–7) -> Phase 4 (Staging + Real Providers + Release Signing + Physical Device E2E) -> Phase 5 (Production)`.
+
+**Remaining Pending Owner Authorizations:**
+1. Confirm Phase 0 diff for committing/pushing aligned docs to `HAVENORA1/RelayNest`, `HAVENORA1/Tikala`, and `HAVENORA1/relaynest-review-docs`.
+2. Explicitly approve **Phase 1B** (`?since=`, `generic_http` test guard, composite cursor, additive `/requests`, `PATCH /keys/:id`, `POST /providers/:id/reset-health`, `last_failure_at`, `worker_subrequests_daily`).
+3. Explicitly approve **Phase 2A** (`0005_accounts.sql`, `d1-write-accounting.ts` reconciliation) when Phase 1B completes, and later **Phase 4 / Phase 5** staging/production credentials & deploy gates.
 
 ---
 
@@ -186,7 +193,7 @@
 | Rate Limiting & Pre-Auth IP Guard | Yes (`RelayNest`) | Yes (`Node` + `workerd`) | N/A | Yes (`48476748448` `RATE_LIMITER` `429`/recover) | **No** | `857a37aa` (CI `48750851533`) |
 | D1 Write Budget Guard (`0004_d1_write_budget.sql`) | Yes (`RelayNest`) | Yes (`12` Node + `workerd`) | `NOT VERIFIED` *(real Edge SIGKILL not run)* | Partial (`3e516f7a` `48744659575`; `857a37aa` delta `NOT VERIFIED`) | **No** | `857a37aa` (CI `48750851533`) |
 | Usage, Hosting Metrics, Alerts, Audit, Settings, Backup | Yes (`RelayNest`) | Yes (Node; `?since=` bug open) | **No** *(live CF GraphQL unverified)* | DB tables exist (`48476748448`) | **No** | `857a37aa` (CI `48750851533`) |
-| Account Architecture (`Provider->Account->Credential`) | **No** (`DESIGN ONLY` local) | SQLite prototype only (`9` cases local) | **No** | **No** | **No** | Local Rev 6 docs (`0004` -> must become `0005`) |
+| Account Architecture (`Provider->Account->Credential`, `0005_accounts.sql`) | **No** (`DESIGN ONLY` — `0005_accounts.sql` NOT CREATED) | SQLite prototype only (`9` cases local) | **No** | **No** | **No** | `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` Rev 6 + Phase 0 Reconciliation |
 | Mobile Stages 0–1 (Shell, Keystore, Connect) | Yes (`Tikala`) | Yes (`27`->`111` total) | **No** *(physical Keystore & live Worker E2E unverified)* | **No** | **No** | `3c012380` / `8e9979af` (CI `48562247495`) |
 | Mobile Stage 2 (Dashboard, Stale State) | Yes (`Tikala`) | Yes (mocked HTTP) | **No** | **No** | **No** | `3c012380` / `8e9979af` (CI `48562247495`) |
 | Mobile Stage 3 (API Keys `rn_`, `FLAG_SECURE`, Clipboard) | Yes (`Tikala`) | Yes (widget/unit mocks) | **No** *(device `FLAG_SECURE`/clipboard unverified)* | **No** | **No** | `3c012380` / `8e9979af` (CI `48562247495`) |
