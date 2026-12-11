@@ -9,7 +9,7 @@
 
 - **Backend (`HAVENORA1/RelayNest`, `main`):** Phase 2 backend (`67a99b8b`) plus the D1 Daily Write Budget Guard (`0004_d1_write_budget.sql`, `.first()` direct read delegation, and `TrackedD1Database.batch()` conservative ambiguous-failure accounting) are merged into `main` at `857a37aa4b87e1cd3464d48f61ca617ebcfd3fca` and passing GitHub Actions CI (`48750851533`).
 - **Mobile (`HAVENORA1/Tikala`, `main`):** Flutter Android management application Stages 0–4 + Safety Follow-Up (`3c0123808dd15e8a34b7328fc5ee1b2db7e05930` / docs `8e9979af99308d2d123fa9ed6cb1a96627a9fc31`) pass static analysis, `111` mocked unit/widget tests, and debug APK compilation (`48562247495`). Stages 5–7 are not started. **No `mobile/` folder exists inside `HAVENORA1/RelayNest`.**
-- **Account Architecture Redesign (`Provider -> Account -> Credential`):** **DESIGN ONLY — NOT IMPLEMENTED (`0005_accounts.sql` NOT CREATED).** Phase 0 renumbered all local design/validation docs (`0004_accounts.sql` -> `0005_accounts.sql`) and documented committed `0004_d1_write_budget.sql` reconciliation findings (`ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md`). Queued in Phase 2A *after* Phase 1B and *before* Flutter Stages 5–7 per owner decision.
+- **Account Architecture Redesign (`Provider -> Account -> Credential`):** **`0005_accounts.sql` — DESIGN ONLY, NOT CREATED.** Documented committed `0004_d1_write_budget.sql` reconciliation findings in `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` (`§§2.4, 5.5`). Queued in Phase 2A *after* Phase 1B and *before* Flutter Stages 5–7 per owner decision.
 - **Production Environment:** **NOT PROVISIONED and NOT DEPLOYED.**
 
 ---
@@ -33,7 +33,7 @@
 3. **D1 Daily Write Budget Guard Stabilization (`857a37aa`, `2026-12-11`):** `0004_d1_write_budget.sql`, atomic reservation/lease/heartbeat/reconcile/recovery, `.first()` delegation, ambiguous vs rollback `batch()` failure accounting, merged into `HAVENORA1/RelayNest` `main`.
 4. **Phase 3 Mobile Stages 0–4 (`3c012380` / `8e9979af`, `2026-12-10`):** Scaffold, Keystore connect/auth, Dashboard, API Keys (`rn_`) w/ `FLAG_SECURE` + clipboard cleanup, and Providers/Credentials/Quotas UI verified in CI (mocked APIs).
 5. **Phase A Account Architecture Design (`ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` Rev 6 + Phase 0 Reconciliation, `2026-12-11`):** **DESIGN ONLY (`0005_accounts.sql` NOT CREATED)** — queued as Phase 2A before Flutter Stages 5–7.
-6. **Phase 0 Repository Sync Verification, Docs Alignment & `0005_accounts.sql` Renumbering (`2026-12-11`):** Verified zero runtime code/SQL diffs, confirmed dual-repo model (`HAVENORA1/RelayNest` + `HAVENORA1/Tikala`), created `HAVENORA1/relaynest-review-docs` (`86a4f0dd`), renumbered `0004_accounts.sql` -> `0005_accounts.sql`, reconciled `0004_d1_write_budget.sql` vs Rev 6, updated `docs/03-api-contract.md` §7.4 & root/audit docs, and produced `PHASE_0_COMPLETION_REPORT.md` (no commits/pushes made pending owner confirmation).
+6. **Phase 0 Repository Sync Verification, Docs Alignment & Migration Renumbering (`2026-12-11`):** Verified zero runtime code/SQL diffs, confirmed dual-repo model (`HAVENORA1/RelayNest` + `HAVENORA1/Tikala`), created `HAVENORA1/relaynest-review-docs`, superseded pre-Phase-0 draft name `0004_accounts.sql` cleanly in favor of `0005_accounts.sql` (`DESIGN ONLY — NOT CREATED`), reconciled `0004_d1_write_budget.sql` vs Rev 6, updated `docs/03-api-contract.md` §7.4 & root/audit docs, and produced `PHASE_0_COMPLETION_REPORT.md` (no commits/pushes to `RelayNest` or `Tikala` pending owner approval).
 
 ---
 
@@ -70,7 +70,7 @@
   - `0003_circuit_window.sql` (`providers.last_failure_at`)
   - `0004_d1_write_budget.sql` (`d1_write_budget_daily` + `d1_write_reservations` + `idx_d1_write_reservations_recover`)
 - **Verification:** `0001`–`0004` pass in `node:sqlite` and CI `workerd` (`48750851533`). Applied to Staging D1 (`relaynest-db-staging` `fa9d6e73...`) in Run `48744659575` (`3e516f7a`). Production D1 is unprovisioned (`0000...`).
-- **Pending Future Migration:** Account Architecture design (`0005_accounts.sql`, renumbered from `0004_accounts.sql` in Phase 0) — **DESIGN ONLY / NOT CREATED**.
+- **Pending Future Migration (`0005`):** **`0005_accounts.sql` — DESIGN ONLY, NOT CREATED** *(superseded pre-Phase-0 draft name `0004_accounts.sql` replaced everywhere in Phase 0)*.
 
 ---
 
@@ -128,7 +128,7 @@
 
 ## 13. Known Bugs
 
-1. **Migration Filename Collision (`RESOLVED IN DESIGN` — Phase 0):** Renumbered `0004_accounts.sql` -> `0005_accounts.sql` (`NOT CREATED`) across all Phase A & Phase 3 docs; documented Rev 6 vs committed `0004_d1_write_budget.sql` (`d1-write-accounting.ts`) reconciliation in `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` (`§§2.4, 5.5`). *(Unresolved runtime D1 accounting items remain flagged for Phase 2A before enabling `accountsSchemaActive`.)*
+1. **Migration Filename Collision (`RESOLVED IN DESIGN` — Phase 0):** Superseded draft name `0004_accounts.sql` replaced across all Phase A & Phase 3 docs with **`0005_accounts.sql` (`DESIGN ONLY — NOT CREATED`)**; documented Rev 6 vs committed `0004_d1_write_budget.sql` (`d1-write-accounting.ts`) reconciliation in `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` (`§§2.4, 5.5`). *(Unresolved runtime D1 accounting items remain flagged for Phase 2A before enabling `accountsSchemaActive`.)*
 2. **Silent `?since=` Ignored (`P1`):** `backend/src/repositories/usage.repository.ts:309-352` ignores `?since=` for `day`, `provider`, and `credential` summaries.
 3. **Destructive `/test` on `generic_http` & Transient Errors (`P2`):** `provider.service.ts:342-365` & `credential.service.ts:242-264` mark `generic_http` providers `degraded` / credentials `invalid` on `/test` (only guarded client-side in Flutter Stage 4 UI).
 4. **Pagination Tie Skip Risk (`P2`):** Strict `created_at < ?` in `usage.repository.ts:290` & `audit.repository.ts:38`.

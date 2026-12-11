@@ -157,7 +157,7 @@ Phase 0 (COMPLETE: Dual-Repo Sync Verified + Docs Aligned + 0005 Renumber + Cont
 ## 8. Database Migration Tasks
 
 - **Applied Baseline:** `0001_init.sql`, `0002_seed_defaults.sql`, `0003_circuit_window.sql`, `0004_d1_write_budget.sql` (`HAVENORA1/RelayNest` `857a37aa`).
-- **Required Fix Before Coding Phase 2A:** Renumber Account Architecture migration from `0004_accounts.sql` to **`backend/migrations/0005_accounts.sql`** in `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md`.
+- **Completed Phase 0 Renumbering:** Superseded draft filename `0004_accounts.sql` has been replaced by **`backend/migrations/0005_accounts.sql (PLANNED — NOT CREATED)`** across `ACCOUNT_ARCHITECTURE_PHASE_A_DESIGN.md` and related docs (do not create or apply `0005_accounts.sql` until Phase 2A is authorized).
 - **`0005_accounts.sql` Tasks:** Create `accounts` table + lease columns + unique/circuit indexes, rebuild `credentials` (`ON DELETE RESTRICT` + composite `(account_id, provider_id)` FK + 1:1 synthetic legacy backfill `acct_leg_<credId>`), add `models.eligibility_mode` + `model_account_eligibility` + SQLite safety triggers, add `account_id` / `account_bucket` attribution columns, and verify `PRAGMA foreign_key_check` cleanly in Node, `workerd`, and Staging D1.
 
 ---
