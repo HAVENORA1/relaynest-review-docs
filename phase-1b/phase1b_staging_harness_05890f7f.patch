@@ -1,0 +1,3271 @@
+diff --git a/.github/workflows/phase1b-staging-verify.yml b/.github/workflows/phase1b-staging-verify.yml
+new file mode 100644
+index 0000000..4e0f250
+--- /dev/null
++++ b/.github/workflows/phase1b-staging-verify.yml
+@@ -0,0 +1,938 @@
++name: RelayNest Phase 1B Staging Verification
++
++on:
++  workflow_dispatch:
++    inputs:
++      approved_backend_sha:
++        description: 'Exact approved RelayNest main commit SHA to deploy/verify on staging'
++        required: true
++        type: string
++        default: '05890f7f34627d567445b689896aa5eb5e1e4243'
++      approved_harness_sha:
++        description: 'Pinned 40-char commit SHA on verify/phase-1b-staging-harness (required for full_staging_verify)'
++        required: false
++        type: string
++        default: ''
++      mode:
++        description: 'Execution mode: read_only_preflight or full_staging_verify'
++        required: true
++        type: choice
++        default: 'read_only_preflight'
++        options:
++          - read_only_preflight
++          - full_staging_verify
++      confirm_staging_deploy:
++        description: 'Type CONFIRM_STAGING_ONLY to authorize Jobs B-F (ignored in read_only_preflight)'
++        required: true
++        type: string
++        default: 'PREVIEW_ONLY'
++      mock_provider_base_url:
++        description: 'Owner-controlled HTTPS port-443 mock origin (required for full_staging_verify, e.g. https://mock.example.workers.dev)'
++        required: false
++        type: string
++        default: ''
++      enable_disposable_provider_keys:
++        description: 'Run live provider tests ONLY for STAGING_TEST_* keys configured in staging Environment'
++        required: false
++        type: boolean
++        default: false
++      enable_analytics_refresh_test:
++        description: 'Test live POST /admin/v1/hosting/refresh if CF_ANALYTICS_TOKEN is configured'
++        required: false
++        type: boolean
++        default: false
++
++permissions:
++  contents: read
++
++concurrency:
++  group: relaynest-phase1b-staging
++  cancel-in-progress: false
++
++env:
++  EXPECTED_BACKEND_SHA: '05890f7f34627d567445b689896aa5eb5e1e4243'
++  EXPECTED_HARNESS_BRANCH: 'verify/phase-1b-staging-harness'
++  EXPECTED_WORKER_NAME: 'relaynest-staging'
++  EXPECTED_D1_NAME: 'relaynest-db-staging'
++  EXPECTED_D1_UUID: 'fa9d6e73-3dd8-401d-84df-969e2a84912e'
++  EXPECTED_KV_ID: 'da6b62e6f1d946bd95a5526730ad1541'
++
++jobs:
++  job_a_read_only_preflight:
++    name: Job A — Read-Only Cloudflare & Staging Preflight
++    runs-on: ubuntu-latest
++    defaults:
++      run:
++        working-directory: backend-runtime/backend
++    env:
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
++      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
++    outputs:
++      preflight_ok: ${{ steps.identity.outputs.preflight_ok }}
++      migrations_clean: ${{ steps.db_inspect.outputs.migrations_clean }}
++      harness_verified: ${{ steps.harness_verify.outputs.harness_verified }}
++      existing_credentials_count: ${{ steps.db_inspect.outputs.existing_credentials_count }}
++      encryption_key_present: ${{ steps.identity.outputs.encryption_key_present }}
++      baseline_counts_json: ${{ steps.db_inspect.outputs.baseline_counts_json }}
++      baseline_settings_json: ${{ steps.db_inspect.outputs.baseline_settings_json }}
++
++    steps:
++      - name: Validate pinned SHA inputs fail-closed
++        shell: bash
++        run: |
++          set -euo pipefail
++          if [ "${{ inputs.approved_backend_sha }}" != "${EXPECTED_BACKEND_SHA}" ]; then
++            echo "ERROR: approved_backend_sha (${{ inputs.approved_backend_sha }}) != EXPECTED_BACKEND_SHA (${EXPECTED_BACKEND_SHA})"
++            exit 1
++          fi
++          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
++          if [ "${{ inputs.mode }}" = "full_staging_verify" ]; then
++            if ! [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
++              echo "ERROR: approved_harness_sha must be a pinned 40-char lowercase hex commit SHA for full_staging_verify."
++              exit 1
++            fi
++          elif [ -n "$HARNESS_SHA" ] && ! [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
++            echo "ERROR: approved_harness_sha when provided must be a valid 40-char lowercase hex commit SHA."
++            exit 1
++          fi
++
++      - name: Checkout immutable backend runtime baseline (05890f7f)
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_backend_sha }}
++          path: backend-runtime
++
++      - name: Checkout verification harness branch commit (when specified)
++        if: inputs.approved_harness_sha != ''
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_harness_sha }}
++          path: harness
++          fetch-depth: 0
++
++      - name: Verify harness commit membership and strict path scope
++        id: harness_verify
++        shell: bash
++        working-directory: ${{ github.workspace }}
++        run: |
++          set -euo pipefail
++          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
++          if [ -z "$HARNESS_SHA" ]; then
++            echo "harness_verified=false" >> "$GITHUB_OUTPUT"
++            echo "No approved_harness_sha supplied (read_only_preflight only)."
++            exit 0
++          fi
++
++          ACTUAL_HARNESS=$(git -C harness rev-parse HEAD)
++          if [ "$ACTUAL_HARNESS" != "$HARNESS_SHA" ]; then
++            echo "ERROR: harness HEAD ($ACTUAL_HARNESS) != requested approved_harness_sha ($HARNESS_SHA)"
++            exit 1
++          fi
++
++          git -C harness fetch --no-tags origin "${EXPECTED_HARNESS_BRANCH}"
++          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" || true
++          if ! git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"; then
++            echo "ERROR: $HARNESS_SHA is not contained in origin/${EXPECTED_HARNESS_BRANCH}."
++            exit 1
++          fi
++
++          CHANGED_FILES=$(git -C harness diff --name-only "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
++          echo "=== HARNESS CHANGED FILES (${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}) ==="
++          echo "$CHANGED_FILES"
++          node -e '
++            const files = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
++            const allowed = (p) =>
++              p === ".github/workflows/phase1b-staging-verify.yml" ||
++              p.startsWith("backend/scripts/phase1b-staging/") ||
++              p === "backend/tests/phase1b-staging-harness.test.ts" ||
++              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md";
++            const violations = files.filter((f) => !allowed(f));
++            if (files.length === 0 || violations.length > 0) {
++              console.error("Disallowed or empty harness diff:", violations);
++              process.exit(1);
++            }
++          ' "$CHANGED_FILES"
++          echo "harness_verified=true" >> "$GITHUB_OUTPUT"
++
++      - name: Verify runtime commit & staging config in wrangler.toml
++        shell: bash
++        run: |
++          set -euo pipefail
++          ACTUAL_SHA=$(git rev-parse HEAD)
++          echo "RUNTIME_CHECKOUT_SHA=$ACTUAL_SHA"
++          test "$ACTUAL_SHA" = "${EXPECTED_BACKEND_SHA}"
++          test ! -f migrations/0005_accounts.sql
++          grep -q "name = \"${EXPECTED_WORKER_NAME}\"" wrangler.toml
++          grep -q "database_name = \"${EXPECTED_D1_NAME}\"" wrangler.toml
++          grep -q "database_id = \"${EXPECTED_D1_UUID}\"" wrangler.toml
++          grep -q "id = \"${EXPECTED_KV_ID}\"" wrangler.toml
++
++      - name: Setup Node.js and pnpm
++        uses: actions/setup-node@v4
++        with:
++          node-version: '22'
++
++      - name: Install exact pnpm (12.22.0) and runtime dependencies
++        run: |
++          npm install -g pnpm@12.22.0
++          pnpm install --frozen-lockfile
++
++      - name: Verify Cloudflare account, Worker, D1 UUID, KV ID, secret NAMES & deployments (fail-closed)
++        id: identity
++        shell: bash
++        run: |
++          set -euo pipefail
++          test -n "${CLOUDFLARE_API_TOKEN:-}"
++          test -n "${CLOUDFLARE_ACCOUNT_ID:-}"
++
++          # 1. Verify Cloudflare Account identity (fail-closed)
++          ACC_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
++            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}")
++          node -e '
++            const res = JSON.parse(process.argv[1]);
++            if (!res.success || !res.result?.id || res.result.id !== process.env.CLOUDFLARE_ACCOUNT_ID) {
++              console.error("Cloudflare account verification failed.");
++              process.exit(1);
++            }
++            console.log("CF_ACCOUNT_NAME:", res.result.name);
++          ' "$ACC_JSON"
++
++          # 2. Verify staging D1 database name & UUID (fail-closed)
++          D1_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
++            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/d1/database/${EXPECTED_D1_UUID}")
++          node -e '
++            const res = JSON.parse(process.argv[1]);
++            if (!res.success || res.result?.uuid !== process.env.EXPECTED_D1_UUID || res.result?.name !== process.env.EXPECTED_D1_NAME) {
++              console.error("Staging D1 identity mismatch.");
++              process.exit(1);
++            }
++            console.log("STAGING_D1_VERIFIED:", res.result.name, res.result.uuid, res.result.version);
++          ' "$D1_JSON"
++
++          # 3. Verify staging KV namespace UUID across paginated results (fail-closed)
++          KV_MATCHED="false"
++          PAGE=1
++          while true; do
++            KV_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
++              "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/storage/kv/namespaces?per_page=100&page=${PAGE}")
++            KV_STATUS=$(node -e '
++              const res = JSON.parse(process.argv[1]);
++              if (!res.success || !Array.isArray(res.result)) process.exit(2);
++              const ns = res.result.find((n) => n.id === process.env.EXPECTED_KV_ID);
++              if (ns) {
++                console.log("FOUND:" + ns.id + ":" + ns.title);
++                process.exit(0);
++              }
++              const totalPages = Number(res.result_info?.total_pages ?? 1);
++              console.log(Number(process.argv[2]) < totalPages ? "NEXT" : "END");
++            ' "$KV_JSON" "$PAGE")
++            if [[ "$KV_STATUS" == FOUND:* ]]; then
++              echo "STAGING_KV_VERIFIED: ${KV_STATUS#FOUND:}"
++              KV_MATCHED="true"
++              break
++            elif [ "$KV_STATUS" = "END" ]; then
++              break
++            fi
++            PAGE=$((PAGE + 1))
++          done
++          test "$KV_MATCHED" = "true"
++
++          # 4. Inspect staging Worker deployments (strictly fail-closed, NO || true)
++          echo "=== WRANGLER DEPLOYMENTS LIST (--env staging) ==="
++          pnpm exec wrangler deployments list --env staging
++
++          # 5. Inspect Worker secret NAMES only (strictly fail-closed, NO empty JSON fallback)
++          echo "=== STAGING SECRET NAMES ONLY ==="
++          SEC_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
++            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${EXPECTED_WORKER_NAME}/secrets")
++          ENC_PRESENT=$(node -e '
++            const res = JSON.parse(process.argv[1]);
++            if (!res.success || !Array.isArray(res.result)) {
++              console.error("Failed to inspect Worker secret names.");
++              process.exit(1);
++            }
++            const names = res.result.map((s) => `${s.name}:${s.type}`);
++            console.error("STAGING_SECRET_NAMES:", JSON.stringify(names));
++            const hasEnc = res.result.some((s) => s.name === "CREDENTIAL_ENCRYPTION_KEY");
++            process.stdout.write(hasEnc ? "true" : "false");
++          ' "$SEC_JSON")
++          echo "encryption_key_present=$ENC_PRESENT" >> "$GITHUB_OUTPUT"
++          echo "preflight_ok=true" >> "$GITHUB_OUTPUT"
++
++      - name: Inspect D1 migrations & snapshot table counts (fail-closed on pending/uncertain migrations)
++        id: db_inspect
++        shell: bash
++        run: |
++          set -euo pipefail
++          echo "=== D1 MIGRATIONS LIST ==="
++          MIG_OUT=$(pnpm exec wrangler d1 migrations list "${EXPECTED_D1_NAME}" --remote --env staging)
++          echo "$MIG_OUT"
++          if echo "$MIG_OUT" | grep -qi "Migrations to be applied"; then
++            echo "ERROR: Pending migrations detected on staging D1; refusing to proceed."
++            exit 1
++          fi
++          if ! echo "$MIG_OUT" | grep -qi "No migrations to be applied"; then
++            echo "ERROR: Uncertain migration state from wrangler d1 migrations list; refusing to proceed."
++            exit 1
++          fi
++
++          APPLIED_MIG_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
++            --command "SELECT name FROM d1_migrations ORDER BY id ASC;")
++          node -e '
++            const data = JSON.parse(process.argv[1]);
++            const rows = (data?.[0]?.results || []).map((r) => r.name);
++            const expected = [
++              "0001_init.sql",
++              "0002_seed_defaults.sql",
++              "0003_circuit_window.sql",
++              "0004_d1_write_budget.sql",
++            ];
++            if (rows.length !== expected.length || expected.some((name, i) => rows[i] !== name)) {
++              console.error("Unexpected applied D1 migrations:", rows);
++              process.exit(1);
++            }
++            console.log("VERIFIED_APPLIED_MIGRATIONS:", JSON.stringify(rows));
++          ' "$APPLIED_MIG_JSON"
++          echo "migrations_clean=true" >> "$GITHUB_OUTPUT"
++
++          echo "=== TABLE COUNTS SNAPSHOT (READ-ONLY) ==="
++          COUNTS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
++            --command "SELECT
++              (SELECT COUNT(*) FROM providers) AS providers,
++              (SELECT COUNT(*) FROM credentials) AS credentials,
++              (SELECT COUNT(*) FROM fallback_groups) AS fallback_groups,
++              (SELECT COUNT(*) FROM models) AS models,
++              (SELECT COUNT(*) FROM gateway_clients) AS gateway_clients,
++              (SELECT COUNT(*) FROM gateway_requests) AS gateway_requests,
++              (SELECT COUNT(*) FROM usage_events) AS usage_events,
++              (SELECT COUNT(*) FROM usage_daily) AS usage_daily,
++              (SELECT COUNT(*) FROM audit_events) AS audit_events,
++              (SELECT COUNT(*) FROM alert_events) AS alert_events,
++              (SELECT COUNT(*) FROM hosting_metrics) AS hosting_metrics,
++              (SELECT COUNT(*) FROM d1_write_budget_daily) AS d1_write_budget_daily,
++              (SELECT COUNT(*) FROM d1_write_reservations WHERE status = 'active') AS active_reservations,
++              (SELECT COUNT(*) FROM settings) AS settings;")
++          echo "$COUNTS_JSON"
++          BASELINE_COUNTS_LINE=$(node -e '
++            const data = JSON.parse(process.argv[1]);
++            const row = data?.[0]?.results?.[0];
++            if (!row || typeof row.credentials !== "number" || !Number.isInteger(row.credentials)) {
++              console.error("Failed to read integer counts row from D1.");
++              process.exit(1);
++            }
++            console.log(JSON.stringify(row));
++          ' "$COUNTS_JSON")
++          CREDS_COUNT=$(node -e 'process.stdout.write(String(JSON.parse(process.argv[1]).credentials));' "$BASELINE_COUNTS_LINE")
++          echo "existing_credentials_count=$CREDS_COUNT" >> "$GITHUB_OUTPUT"
++          {
++            echo "baseline_counts_json<<EOF_COUNTS"
++            echo "$BASELINE_COUNTS_LINE"
++            echo "EOF_COUNTS"
++          } >> "$GITHUB_OUTPUT"
++
++          SETTINGS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
++            --command "SELECT key, value_json FROM settings ORDER BY key ASC;" | node -e '
++              const fs = require("fs");
++              const data = JSON.parse(fs.readFileSync(0, "utf8"));
++              const rows = data?.[0]?.results || [];
++              process.stdout.write(JSON.stringify(rows));
++            ')
++          {
++            echo "baseline_settings_json<<EOF_SETTINGS"
++            echo "$SETTINGS_JSON"
++            echo "EOF_SETTINGS"
++          } >> "$GITHUB_OUTPUT"
++
++  job_b_deploy_staging:
++    name: Job B — Isolated Staging Deploy (--env staging ONLY)
++    needs: [job_a_read_only_preflight]
++    if: >-
++      needs.job_a_read_only_preflight.outputs.preflight_ok == 'true' &&
++      needs.job_a_read_only_preflight.outputs.migrations_clean == 'true' &&
++      needs.job_a_read_only_preflight.outputs.harness_verified == 'true' &&
++      inputs.mode == 'full_staging_verify' &&
++      inputs.confirm_staging_deploy == 'CONFIRM_STAGING_ONLY' &&
++      inputs.approved_backend_sha == '05890f7f34627d567445b689896aa5eb5e1e4243'
++    runs-on: ubuntu-latest
++    environment: staging
++    defaults:
++      run:
++        working-directory: backend-runtime/backend
++    env:
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
++      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
++      STAGING_CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.STAGING_CREDENTIAL_ENCRYPTION_KEY }}
++      EXISTING_CREDENTIALS_COUNT: ${{ needs.job_a_read_only_preflight.outputs.existing_credentials_count }}
++      ENCRYPTION_KEY_PRESENT: ${{ needs.job_a_read_only_preflight.outputs.encryption_key_present }}
++    outputs:
++      staging_url: ${{ steps.deploy.outputs.staging_url }}
++
++    steps:
++      - name: Checkout immutable backend runtime baseline (05890f7f)
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_backend_sha }}
++          path: backend-runtime
++
++      - name: Verify runtime commit, mock URL & encryption key lifecycle safety
++        shell: bash
++        run: |
++          set -euo pipefail
++          test "$(git rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
++          test ! -f migrations/0005_accounts.sql
++          if [ -z "${{ inputs.mock_provider_base_url }}" ] || [[ "${{ inputs.mock_provider_base_url }}" != https://* ]]; then
++            echo "ERROR: mock_provider_base_url must be a valid https:// URL for full_staging_verify."
++            exit 1
++          fi
++          if [ "${EXISTING_CREDENTIALS_COUNT}" != "0" ]; then
++            echo "ERROR: Staging D1 has ${EXISTING_CREDENTIALS_COUNT} existing credential(s). Refusing to overwrite or risk mismatch with CREDENTIAL_ENCRYPTION_KEY until compatibility and data state are verified."
++            exit 1
++          fi
++          if [ -z "${STAGING_CREDENTIAL_ENCRYPTION_KEY:-}" ]; then
++            echo "ERROR: Missing STAGING_CREDENTIAL_ENCRYPTION_KEY secret in staging GitHub Environment."
++            exit 1
++          fi
++          echo "::add-mask::${STAGING_CREDENTIAL_ENCRYPTION_KEY}"
++          node -e '
++            const raw = Buffer.from(process.env.STAGING_CREDENTIAL_ENCRYPTION_KEY || "", "base64");
++            if (raw.length !== 32) {
++              console.error("STAGING_CREDENTIAL_ENCRYPTION_KEY must decode to 32 bytes (AES-256).");
++              process.exit(1);
++            }
++          '
++
++      - name: Setup Node.js and pnpm
++        uses: actions/setup-node@v4
++        with:
++          node-version: '22'
++
++      - name: Install exact pnpm (12.22.0) and runtime dependencies
++        run: |
++          npm install -g pnpm@12.22.0
++          pnpm install --frozen-lockfile
++
++      - name: Set single lifecycle encryption key once, deploy staging, smoke-check & invalidate smoke admin token
++        id: deploy
++        shell: bash
++        run: |
++          set -euo pipefail
++          echo "::add-mask::${STAGING_CREDENTIAL_ENCRYPTION_KEY}"
++
++          invalidate_job_b_admin() {
++            local lock_hash
++            lock_hash=$(openssl rand -hex 32)
++            echo "::add-mask::$lock_hash"
++            printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging >/dev/null || true
++          }
++
++          # Set dedicated staging encryption key ONCE for the entire verification lifecycle (never rotated in C/D/E/F).
++          if [ "${ENCRYPTION_KEY_PRESENT}" = "true" ]; then
++            echo "Verified staging D1 has 0 credentials; aligning single lifecycle STAGING_CREDENTIAL_ENCRYPTION_KEY."
++          else
++            echo "Initializing single lifecycle STAGING_CREDENTIAL_ENCRYPTION_KEY on staging Worker."
++          fi
++          printf '%s' "$STAGING_CREDENTIAL_ENCRYPTION_KEY" | pnpm exec wrangler secret put CREDENTIAL_ENCRYPTION_KEY --env staging
++
++          # Rotate ephemeral admin token for smoke verification ONLY; mark before secret put so always() cleanup runs on any failure/cancel.
++          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
++          touch "${RUNNER_TEMP}/job_b_admin_active"
++          trap 'invalidate_job_b_admin' EXIT
++
++          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
++          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
++          echo "::add-mask::$EPHEM_ADMIN"
++          echo "::add-mask::$EPHEM_HASH"
++
++          printf '%s' "$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++
++          DEPLOY_OUT=$(pnpm exec wrangler deploy --env staging 2>&1)
++          echo "$DEPLOY_OUT"
++          STAGING_URL=$(echo "$DEPLOY_OUT" | grep -Eo 'https://relaynest-staging\.[^[:space:]]+\.workers\.dev' | head -n 1)
++          test -n "$STAGING_URL"
++          echo "staging_url=$STAGING_URL" >> "$GITHUB_OUTPUT"
++
++          for attempt in 1 2 3 4 5; do
++            CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${EPHEM_ADMIN}" "${STAGING_URL}/admin/v1/session" || echo "000")
++            echo "Session smoke attempt $attempt -> HTTP $CODE"
++            if [ "$CODE" = "200" ]; then
++              rm -f "${RUNNER_TEMP}/job_b_admin_active"
++              invalidate_job_b_admin
++              trap - EXIT
++              exit 0
++            fi
++            sleep 3
++          done
++          exit 1
++
++      - name: Ensure Job B ephemeral admin token is invalidated on failure or cancellation
++        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
++        shell: bash
++        run: |
++          set -euo pipefail
++          LOCK_HASH=$(openssl rand -hex 32)
++          echo "::add-mask::$LOCK_HASH"
++          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++          rm -f "${RUNNER_TEMP}/job_b_admin_active"
++
++  job_c_admin_api_tests:
++    name: Job C — Paced Phase 1B Admin API Verification
++    needs: [job_a_read_only_preflight, job_b_deploy_staging]
++    runs-on: ubuntu-latest
++    environment: staging
++    defaults:
++      run:
++        working-directory: backend-runtime/backend
++    env:
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
++      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
++      STAGING_URL: ${{ needs.job_b_deploy_staging.outputs.staging_url }}
++      ENABLE_ANALYTICS_REFRESH_TEST: ${{ inputs.enable_analytics_refresh_test }}
++
++    steps:
++      - name: Checkout immutable backend runtime baseline (05890f7f)
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_backend_sha }}
++          path: backend-runtime
++
++      - name: Checkout pinned verification harness commit
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_harness_sha }}
++          path: harness
++          fetch-depth: 0
++
++      - name: Verify runtime & harness commits fail-closed
++        shell: bash
++        working-directory: ${{ github.workspace }}
++        run: |
++          set -euo pipefail
++          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
++          test "$(git -C backend-runtime rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
++          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
++          git -C harness fetch --no-tags origin "${EXPECTED_HARNESS_BRANCH}"
++          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" || true
++          git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
++          CHANGED_FILES=$(git -C harness diff --name-only "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
++          node -e '
++            const files = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
++            const allowed = (p) =>
++              p === ".github/workflows/phase1b-staging-verify.yml" ||
++              p.startsWith("backend/scripts/phase1b-staging/") ||
++              p === "backend/tests/phase1b-staging-harness.test.ts" ||
++              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md";
++            const violations = files.filter((f) => !allowed(f));
++            if (files.length === 0 || violations.length > 0) {
++              console.error("Disallowed or empty harness diff:", violations);
++              process.exit(1);
++            }
++          ' "$CHANGED_FILES"
++
++      - name: Setup Node.js and pnpm
++        uses: actions/setup-node@v4
++        with:
++          node-version: '22'
++
++      - name: Install exact pnpm (12.22.0) and runtime dependencies
++        run: |
++          npm install -g pnpm@12.22.0
++          pnpm install --frozen-lockfile
++
++      - name: Compile verified harness TypeScript runner
++        shell: bash
++        run: |
++          set -euo pipefail
++          mkdir -p "${RUNNER_TEMP}/harness"
++          "${GITHUB_WORKSPACE}/backend-runtime/backend/node_modules/.bin/tsc" \
++            "${GITHUB_WORKSPACE}"/harness/backend/scripts/phase1b-staging/*.ts \
++            --outDir "${RUNNER_TEMP}/harness" \
++            --rootDir "${GITHUB_WORKSPACE}/harness/backend/scripts/phase1b-staging" \
++            --module commonjs \
++            --moduleResolution node \
++            --target ES2022 \
++            --strict \
++            --noUncheckedIndexedAccess \
++            --esModuleInterop \
++            --skipLibCheck
++          printf '{"type":"commonjs"}\n' > "${RUNNER_TEMP}/harness/package.json"
++
++      - name: Execute Job C Admin API verification with independent admin token rotation (encryption key untouched)
++        shell: bash
++        run: |
++          set -euo pipefail
++          invalidate_admin_token() {
++            local lock_hash
++            lock_hash=$(openssl rand -hex 32)
++            echo "::add-mask::$lock_hash"
++            printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging >/dev/null || true
++          }
++
++          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
++          trap 'invalidate_admin_token' EXIT
++
++          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
++          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
++          echo "::add-mask::$EPHEM_ADMIN"
++          echo "::add-mask::$EPHEM_HASH"
++          printf '%s' "$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++
++          STAGING_HARNESS_JOB=c \
++          EPHEM_ADMIN="$EPHEM_ADMIN" \
++          RUNTIME_BACKEND_DIR="${GITHUB_WORKSPACE}/backend-runtime/backend" \
++            node "${RUNNER_TEMP}/harness/cli.js"
++
++      - name: Invalidate Job C ephemeral admin token (always)
++        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
++        shell: bash
++        run: |
++          set -euo pipefail
++          LOCK_HASH=$(openssl rand -hex 32)
++          echo "::add-mask::$LOCK_HASH"
++          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++
++  job_d_provider_tests:
++    name: Job D — HTTPS-443 Mock & Disposable Provider Keys Verification
++    needs: [job_b_deploy_staging, job_c_admin_api_tests]
++    runs-on: ubuntu-latest
++    environment: staging
++    defaults:
++      run:
++        working-directory: backend-runtime/backend
++    env:
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
++      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
++      STAGING_URL: ${{ needs.job_b_deploy_staging.outputs.staging_url }}
++      MOCK_BASE_URL: ${{ inputs.mock_provider_base_url }}
++      ENABLE_DISPOSABLE_KEYS: ${{ inputs.enable_disposable_provider_keys }}
++
++    steps:
++      - name: Checkout immutable backend runtime baseline (05890f7f)
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_backend_sha }}
++          path: backend-runtime
++
++      - name: Checkout pinned verification harness commit
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_harness_sha }}
++          path: harness
++          fetch-depth: 0
++
++      - name: Verify runtime & harness commits fail-closed
++        shell: bash
++        working-directory: ${{ github.workspace }}
++        run: |
++          set -euo pipefail
++          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
++          test "$(git -C backend-runtime rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
++          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
++          git -C harness fetch --no-tags origin "${EXPECTED_HARNESS_BRANCH}"
++          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" || true
++          git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
++          CHANGED_FILES=$(git -C harness diff --name-only "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
++          node -e '
++            const files = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
++            const allowed = (p) =>
++              p === ".github/workflows/phase1b-staging-verify.yml" ||
++              p.startsWith("backend/scripts/phase1b-staging/") ||
++              p === "backend/tests/phase1b-staging-harness.test.ts" ||
++              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md";
++            const violations = files.filter((f) => !allowed(f));
++            if (files.length === 0 || violations.length > 0) {
++              console.error("Disallowed or empty harness diff:", violations);
++              process.exit(1);
++            }
++          ' "$CHANGED_FILES"
++
++      - name: Setup Node.js and pnpm
++        uses: actions/setup-node@v4
++        with:
++          node-version: '22'
++
++      - name: Install exact pnpm (12.22.0) and runtime dependencies
++        run: |
++          npm install -g pnpm@12.22.0
++          pnpm install --frozen-lockfile
++
++      - name: Compile verified harness TypeScript runner
++        shell: bash
++        run: |
++          set -euo pipefail
++          mkdir -p "${RUNNER_TEMP}/harness"
++          "${GITHUB_WORKSPACE}/backend-runtime/backend/node_modules/.bin/tsc" \
++            "${GITHUB_WORKSPACE}"/harness/backend/scripts/phase1b-staging/*.ts \
++            --outDir "${RUNNER_TEMP}/harness" \
++            --rootDir "${GITHUB_WORKSPACE}/harness/backend/scripts/phase1b-staging" \
++            --module commonjs \
++            --moduleResolution node \
++            --target ES2022 \
++            --strict \
++            --noUncheckedIndexedAccess \
++            --esModuleInterop \
++            --skipLibCheck
++          printf '{"type":"commonjs"}\n' > "${RUNNER_TEMP}/harness/package.json"
++
++      - name: Execute Job D mock + disposable provider suite (encryption key untouched)
++        shell: bash
++        env:
++          DISPOSABLE_OPENROUTER_KEY: ${{ secrets.STAGING_TEST_OPENROUTER_KEY }}
++          DISPOSABLE_GROQ_KEY: ${{ secrets.STAGING_TEST_GROQ_KEY }}
++          DISPOSABLE_GEMINI_KEY: ${{ secrets.STAGING_TEST_GEMINI_KEY }}
++          DISPOSABLE_CEREBRAS_KEY: ${{ secrets.STAGING_TEST_CEREBRAS_KEY }}
++        run: |
++          set -euo pipefail
++          invalidate_admin_token() {
++            local lock_hash
++            lock_hash=$(openssl rand -hex 32)
++            echo "::add-mask::$lock_hash"
++            printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging >/dev/null || true
++          }
++
++          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
++          trap 'invalidate_admin_token' EXIT
++
++          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
++          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
++          echo "::add-mask::$EPHEM_ADMIN"
++          echo "::add-mask::$EPHEM_HASH"
++          printf '%s' "$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++
++          STAGING_HARNESS_JOB=d \
++          EPHEM_ADMIN="$EPHEM_ADMIN" \
++          RUNTIME_BACKEND_DIR="${GITHUB_WORKSPACE}/backend-runtime/backend" \
++            node "${RUNNER_TEMP}/harness/cli.js"
++
++      - name: Invalidate Job D ephemeral admin token (always)
++        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
++        shell: bash
++        run: |
++          set -euo pipefail
++          LOCK_HASH=$(openssl rand -hex 32)
++          echo "::add-mask::$LOCK_HASH"
++          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++
++  job_e_d1_budget_tests:
++    name: Job E — Bounded D1 Write Budget Guard Verification
++    needs: [job_a_read_only_preflight, job_b_deploy_staging, job_d_provider_tests]
++    runs-on: ubuntu-latest
++    environment: staging
++    defaults:
++      run:
++        working-directory: backend-runtime/backend
++    env:
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
++      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
++      STAGING_URL: ${{ needs.job_b_deploy_staging.outputs.staging_url }}
++      MOCK_BASE_URL: ${{ inputs.mock_provider_base_url }}
++
++    steps:
++      - name: Checkout immutable backend runtime baseline (05890f7f)
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_backend_sha }}
++          path: backend-runtime
++
++      - name: Checkout pinned verification harness commit
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_harness_sha }}
++          path: harness
++          fetch-depth: 0
++
++      - name: Verify runtime & harness commits fail-closed
++        shell: bash
++        working-directory: ${{ github.workspace }}
++        run: |
++          set -euo pipefail
++          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
++          test "$(git -C backend-runtime rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
++          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
++          git -C harness fetch --no-tags origin "${EXPECTED_HARNESS_BRANCH}"
++          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" || true
++          git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
++          CHANGED_FILES=$(git -C harness diff --name-only "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
++          node -e '
++            const files = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
++            const allowed = (p) =>
++              p === ".github/workflows/phase1b-staging-verify.yml" ||
++              p.startsWith("backend/scripts/phase1b-staging/") ||
++              p === "backend/tests/phase1b-staging-harness.test.ts" ||
++              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md";
++            const violations = files.filter((f) => !allowed(f));
++            if (files.length === 0 || violations.length > 0) {
++              console.error("Disallowed or empty harness diff:", violations);
++              process.exit(1);
++            }
++          ' "$CHANGED_FILES"
++
++      - name: Setup Node.js and pnpm
++        uses: actions/setup-node@v4
++        with:
++          node-version: '22'
++
++      - name: Install exact pnpm (12.22.0) and runtime dependencies
++        run: |
++          npm install -g pnpm@12.22.0
++          pnpm install --frozen-lockfile
++
++      - name: Compile verified harness TypeScript runner
++        shell: bash
++        run: |
++          set -euo pipefail
++          mkdir -p "${RUNNER_TEMP}/harness"
++          "${GITHUB_WORKSPACE}/backend-runtime/backend/node_modules/.bin/tsc" \
++            "${GITHUB_WORKSPACE}"/harness/backend/scripts/phase1b-staging/*.ts \
++            --outDir "${RUNNER_TEMP}/harness" \
++            --rootDir "${GITHUB_WORKSPACE}/harness/backend/scripts/phase1b-staging" \
++            --module commonjs \
++            --moduleResolution node \
++            --target ES2022 \
++            --strict \
++            --noUncheckedIndexedAccess \
++            --esModuleInterop \
++            --skipLibCheck
++          printf '{"type":"commonjs"}\n' > "${RUNNER_TEMP}/harness/package.json"
++
++      - name: Execute Job E bounded D1 write budget tests (encryption key untouched)
++        shell: bash
++        run: |
++          set -euo pipefail
++          invalidate_admin_token() {
++            local lock_hash
++            lock_hash=$(openssl rand -hex 32)
++            echo "::add-mask::$lock_hash"
++            printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging >/dev/null || true
++          }
++
++          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
++          trap 'invalidate_admin_token' EXIT
++
++          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
++          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
++          echo "::add-mask::$EPHEM_ADMIN"
++          echo "::add-mask::$EPHEM_HASH"
++          printf '%s' "$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++
++          STAGING_HARNESS_JOB=e \
++          EPHEM_ADMIN="$EPHEM_ADMIN" \
++          RUNTIME_BACKEND_DIR="${GITHUB_WORKSPACE}/backend-runtime/backend" \
++            node "${RUNNER_TEMP}/harness/cli.js"
++
++      - name: Invalidate Job E ephemeral admin token (always)
++        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
++        shell: bash
++        run: |
++          set -euo pipefail
++          LOCK_HASH=$(openssl rand -hex 32)
++          echo "::add-mask::$LOCK_HASH"
++          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++
++  job_f_post_run_lockdown:
++    name: Job F — Post-Run Admin Token Lockdown & D1 Parity Audit
++    needs:
++      - job_a_read_only_preflight
++      - job_b_deploy_staging
++      - job_c_admin_api_tests
++      - job_d_provider_tests
++      - job_e_d1_budget_tests
++    if: >-
++      always() &&
++      needs.job_a_read_only_preflight.outputs.preflight_ok == 'true' &&
++      inputs.mode == 'full_staging_verify' &&
++      inputs.confirm_staging_deploy == 'CONFIRM_STAGING_ONLY' &&
++      needs.job_b_deploy_staging.result != 'skipped'
++    runs-on: ubuntu-latest
++    environment: staging
++    defaults:
++      run:
++        working-directory: backend-runtime/backend
++    env:
++      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
++      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
++      BASELINE_COUNTS_JSON: ${{ needs.job_a_read_only_preflight.outputs.baseline_counts_json }}
++      BASELINE_SETTINGS_JSON: ${{ needs.job_a_read_only_preflight.outputs.baseline_settings_json }}
++
++    steps:
++      - name: Checkout immutable backend runtime baseline (05890f7f)
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ inputs.approved_backend_sha }}
++          path: backend-runtime
++
++      - name: Setup Node.js and pnpm
++        uses: actions/setup-node@v4
++        with:
++          node-version: '22'
++
++      - name: Install exact pnpm (12.22.0) and runtime dependencies
++        run: |
++          npm install -g pnpm@12.22.0
++          pnpm install --frozen-lockfile
++
++      - name: Finalize ephemeral admin token invalidation & audit D1 baseline parity (CREDENTIAL_ENCRYPTION_KEY untouched)
++        shell: bash
++        run: |
++          set -euo pipefail
++          # Only OWNER_ADMIN_TOKEN_HASH is scrambled here; CREDENTIAL_ENCRYPTION_KEY is NEVER rotated in Job F.
++          LOCK_HASH=$(openssl rand -hex 32)
++          echo "::add-mask::$LOCK_HASH"
++          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
++
++          echo "=== POST-RUN D1 CLEANLINESS CHECK ==="
++          COUNTS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
++            --command "SELECT
++              (SELECT COUNT(*) FROM providers) AS providers,
++              (SELECT COUNT(*) FROM credentials) AS credentials,
++              (SELECT COUNT(*) FROM fallback_groups) AS fallback_groups,
++              (SELECT COUNT(*) FROM models) AS models,
++              (SELECT COUNT(*) FROM gateway_clients) AS gateway_clients,
++              (SELECT COUNT(*) FROM gateway_requests) AS gateway_requests,
++              (SELECT COUNT(*) FROM usage_events) AS usage_events,
++              (SELECT COUNT(*) FROM usage_daily) AS usage_daily,
++              (SELECT COUNT(*) FROM audit_events) AS audit_events,
++              (SELECT COUNT(*) FROM alert_events) AS alert_events,
++              (SELECT COUNT(*) FROM d1_write_reservations WHERE status = 'active') AS active_reservations;")
++          echo "$COUNTS_JSON"
++
++          CURRENT_SETTINGS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
++            --command "SELECT key, value_json FROM settings ORDER BY key ASC;" | node -e '
++              const fs = require("fs");
++              const data = JSON.parse(fs.readFileSync(0, "utf8"));
++              const rows = data?.[0]?.results || [];
++              process.stdout.write(JSON.stringify(rows));
++            ')
++
++          node -e '
++            const baselineSettings = JSON.parse(process.env.BASELINE_SETTINGS_JSON || "[]");
++            const currentSettings = JSON.parse(process.argv[1] || "[]");
++            if (JSON.stringify(baselineSettings) !== JSON.stringify(currentSettings)) {
++              console.error("Staging settings drifted from Job A baseline!");
++              process.exit(1);
++            }
++            const baselineCounts = JSON.parse(process.env.BASELINE_COUNTS_JSON || "{}");
++            const counts = JSON.parse(process.argv[2] || "[]")?.[0]?.results?.[0];
++            if (!counts) {
++              console.error("Missing post-run D1 counts row.");
++              process.exit(1);
++            }
++            for (const col of [
++              "providers",
++              "credentials",
++              "fallback_groups",
++              "models",
++              "gateway_clients",
++              "gateway_requests",
++              "usage_events",
++              "usage_daily",
++              "audit_events",
++              "alert_events",
++              "active_reservations",
++            ]) {
++              if (Number(counts[col]) !== Number(baselineCounts[col])) {
++                console.error(`Table count parity mismatch for ${col}: baseline=${baselineCounts[col]} current=${counts[col]}`);
++                process.exit(1);
++              }
++            }
++            console.log("POST-RUN CLEANLINESS & SETTINGS PARITY PASSED.");
++          ' "$CURRENT_SETTINGS_JSON" "$COUNTS_JSON"
+diff --git a/backend/scripts/phase1b-staging/cli.ts b/backend/scripts/phase1b-staging/cli.ts
+new file mode 100644
+index 0000000..3843871
+--- /dev/null
++++ b/backend/scripts/phase1b-staging/cli.ts
+@@ -0,0 +1,99 @@
++import {
++  createFetchHttpTransport,
++  createWranglerD1Executor,
++  getNodeProcess,
++  PacedAdminClient,
++  redactSecrets,
++} from './common.js';
++import { runJobCAdminTests } from './job-c-admin.js';
++import {
++  runJobDProviderTests,
++  type DisposableProviderConfig,
++  type DisposableProviderName,
++} from './job-d-provider.js';
++import { runJobED1BudgetTests } from './job-e-d1-budget.js';
++
++function requireEnv(name: string): string {
++  const val = getNodeProcess().env[name]?.trim();
++  if (!val) throw new Error(`Missing required environment variable: ${name}`);
++  return val;
++}
++
++function readDisposableKeys(): Partial<Record<DisposableProviderName, DisposableProviderConfig>> {
++  const env = getNodeProcess().env;
++  const out: Partial<Record<DisposableProviderName, DisposableProviderConfig>> = {};
++  const map: Record<DisposableProviderName, string> = {
++    openrouter: 'DISPOSABLE_OPENROUTER_KEY',
++    groq: 'DISPOSABLE_GROQ_KEY',
++    gemini: 'DISPOSABLE_GEMINI_KEY',
++    cerebras: 'DISPOSABLE_CEREBRAS_KEY',
++  };
++  for (const [provider, envVar] of Object.entries(map) as Array<[DisposableProviderName, string]>) {
++    const val = env[envVar]?.trim();
++    if (val) out[provider] = { apiKey: val };
++  }
++  return out;
++}
++
++async function main(): Promise<void> {
++  const proc = getNodeProcess();
++  const job = requireEnv('STAGING_HARNESS_JOB');
++  const stagingUrl = requireEnv('STAGING_URL');
++  const adminToken = requireEnv('EPHEM_ADMIN');
++  const accountId = requireEnv('CLOUDFLARE_ACCOUNT_ID');
++  const apiToken = requireEnv('CLOUDFLARE_API_TOKEN');
++  const databaseName = proc.env.EXPECTED_D1_NAME?.trim() || 'relaynest-db-staging';
++
++  const secretsToMask = [
++    adminToken,
++    apiToken,
++    proc.env.DISPOSABLE_OPENROUTER_KEY ?? '',
++    proc.env.DISPOSABLE_GROQ_KEY ?? '',
++    proc.env.DISPOSABLE_GEMINI_KEY ?? '',
++    proc.env.DISPOSABLE_CEREBRAS_KEY ?? '',
++  ];
++
++  const client = new PacedAdminClient({
++    baseUrl: stagingUrl,
++    adminToken,
++    transport: createFetchHttpTransport(),
++    minIntervalMs: 2200,
++    knownSecrets: secretsToMask,
++  });
++
++  const d1 = createWranglerD1Executor({
++    databaseName,
++    accountId,
++    apiToken,
++    cwd: proc.env.RUNTIME_BACKEND_DIR?.trim() || proc.cwd(),
++  });
++
++  try {
++    if (job === 'c') {
++      const res = await runJobCAdminTests(client, d1, {
++        enableAnalyticsRefreshTest: proc.env.ENABLE_ANALYTICS_REFRESH_TEST === 'true',
++      });
++      console.log(JSON.stringify({ job: 'c', status: 'PASS', ...res }));
++    } else if (job === 'd') {
++      const mockBaseUrl = requireEnv('MOCK_BASE_URL');
++      const enableKeys = proc.env.ENABLE_DISPOSABLE_KEYS === 'true';
++      const res = await runJobDProviderTests(client, d1, {
++        mockBaseUrl,
++        disposableKeys: enableKeys ? readDisposableKeys() : undefined,
++      });
++      console.log(JSON.stringify({ job: 'd', status: 'PASS', ...res }));
++    } else if (job === 'e') {
++      const mockBaseUrl = requireEnv('MOCK_BASE_URL');
++      const res = await runJobED1BudgetTests(client, d1, { mockBaseUrl });
++      console.log(JSON.stringify({ job: 'e', status: 'PASS', ...res }));
++    } else {
++      throw new Error(`Unsupported STAGING_HARNESS_JOB: "${job}"`);
++    }
++  } catch (err) {
++    const rawMsg = err instanceof Error ? err.stack ?? err.message : String(err);
++    console.error(redactSecrets(rawMsg, secretsToMask));
++    proc.exitCode = 1;
++  }
++}
++
++void main();
+diff --git a/backend/scripts/phase1b-staging/common.ts b/backend/scripts/phase1b-staging/common.ts
+new file mode 100644
+index 0000000..71d4e9b
+--- /dev/null
++++ b/backend/scripts/phase1b-staging/common.ts
+@@ -0,0 +1,670 @@
++export interface NodeProcessHandle {
++  env: Record<string, string | undefined>;
++  cwd(): string;
++  exitCode?: number;
++}
++
++export function getNodeProcess(): NodeProcessHandle {
++  const proc = (globalThis as unknown as { process?: NodeProcessHandle }).process;
++  if (!proc) {
++    throw new Error('Node process handle is unavailable in this runtime.');
++  }
++  return proc;
++}
++
++export const EXPECTED_STAGING_D1_NAME = 'relaynest-db-staging';
++export const EXPECTED_STAGING_D1_UUID = 'fa9d6e73-3dd8-401d-84df-969e2a84912e';
++export const EXPECTED_STAGING_KV_ID = 'da6b62e6f1d946bd95a5526730ad1541';
++
++const SAFE_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
++const SAFE_UTC_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
++
++const ALLOWED_DELETE_TABLES = new Set([
++  'providers',
++  'credentials',
++  'fallback_groups',
++  'models',
++  'gateway_clients',
++  'gateway_requests',
++  'usage_events',
++  'alert_events',
++  'audit_events',
++  'hosting_metrics',
++  'd1_write_reservations',
++]);
++
++export interface HttpResponseData {
++  status: number;
++  headers: Headers;
++  text: string;
++  json: Record<string, unknown> | null;
++}
++
++export interface HttpTransport {
++  request(url: string, init: RequestInit): Promise<HttpResponseData>;
++}
++
++export interface D1Executor {
++  query<T extends Record<string, unknown>>(sql: string): Promise<T[]>;
++  execute(sql: string): Promise<void>;
++  verifyDatabaseIdentity(expectedName: string, expectedUuid: string): Promise<void>;
++}
++
++export function createFetchHttpTransport(): HttpTransport {
++  return {
++    async request(url: string, init: RequestInit): Promise<HttpResponseData> {
++      const res = await fetch(url, init);
++      const text = await res.text();
++      let json: Record<string, unknown> | null = null;
++      try {
++        json = JSON.parse(text) as Record<string, unknown>;
++      } catch {
++        json = null;
++      }
++      return { status: res.status, headers: res.headers, text, json };
++    },
++  };
++}
++
++export function createWranglerD1Executor(params: {
++  databaseName: string;
++  accountId: string;
++  apiToken: string;
++  cwd?: string;
++}): D1Executor {
++  const proc = getNodeProcess();
++  const runSqlJson = async (
++    sql: string,
++  ): Promise<Array<{ results?: Array<Record<string, unknown>> }>> => {
++    const modName = 'node:child_process';
++    const { execFile } = (await import(modName)) as {
++      execFile: (
++        file: string,
++        args: readonly string[],
++        options: {
++          cwd?: string;
++          env?: Record<string, string | undefined>;
++          encoding: 'utf8';
++          timeout?: number;
++        },
++        cb: (err: Error | null, stdout: string, stderr: string) => void,
++      ) => void;
++    };
++    const out = await new Promise<string>((resolve, reject) => {
++      execFile(
++        'pnpm',
++        [
++          'exec',
++          'wrangler',
++          'd1',
++          'execute',
++          params.databaseName,
++          '--remote',
++          '--env',
++          'staging',
++          '--json',
++          '--command',
++          sql,
++        ],
++        {
++          cwd: params.cwd ?? proc.cwd(),
++          env: {
++            ...proc.env,
++            CLOUDFLARE_ACCOUNT_ID: params.accountId,
++            CLOUDFLARE_API_TOKEN: params.apiToken,
++          },
++          encoding: 'utf8',
++          timeout: 60_000,
++        },
++        (err, stdout, stderr) => {
++          if (err) {
++            const detail = stderr ? `${err.message}: ${stderr}` : err.message;
++            reject(new Error(`wrangler d1 execute failed: ${detail}`));
++            return;
++          }
++          resolve(stdout);
++        },
++      );
++    });
++    return JSON.parse(out) as Array<{ results?: Array<Record<string, unknown>> }>;
++  };
++
++  return {
++    async query<T extends Record<string, unknown>>(sql: string): Promise<T[]> {
++      const parsed = await runSqlJson(sql);
++      return (parsed[0]?.results ?? []) as T[];
++    },
++    async execute(sql: string): Promise<void> {
++      await runSqlJson(sql);
++    },
++    async verifyDatabaseIdentity(expectedName: string, expectedUuid: string): Promise<void> {
++      if (params.databaseName !== expectedName) {
++        throw new Error(
++          `Refusing D1 operation: configured DB "${params.databaseName}" != "${expectedName}".`,
++        );
++      }
++      const res = await fetch(
++        `https://api.cloudflare.com/client/v4/accounts/${params.accountId}/d1/database/${expectedUuid}`,
++        {
++          headers: { authorization: `Bearer ${params.apiToken}` },
++        },
++      );
++      if (!res.ok) {
++        throw new Error(`Cloudflare D1 metadata check failed with HTTP ${res.status}.`);
++      }
++      const body = (await res.json()) as {
++        success?: boolean;
++        result?: { name?: string; uuid?: string };
++      };
++      if (
++        !body.success ||
++        body.result?.uuid !== expectedUuid ||
++        body.result?.name !== expectedName
++      ) {
++        throw new Error('Cloudflare D1 database identity mismatch; aborting fail-closed.');
++      }
++    },
++  };
++}
++
++export function assert(cond: unknown, message: string): asserts cond {
++  if (!cond) {
++    throw new Error(`Assertion failed: ${message}`);
++  }
++}
++
++export function redactSecrets(input: string, secretsToMask: string[]): string {
++  let out = input
++    .replace(/\brn_[a-zA-Z0-9_-]{8,}\b/g, 'rn_[REDACTED]')
++    .replace(/\brna_[a-zA-Z0-9_-]{8,}\b/g, 'rna_[REDACTED]')
++    .replace(/\b(?:sk-[a-zA-Z0-9_-]{8,}|gsk_[a-zA-Z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,})\b/g, '[KEY_REDACTED]')
++    .replace(/(authorization["']?\s*[:=]\s*["']?Bearer\s+)[^\s"',}]+/gi, '$1[REDACTED]');
++  for (const s of secretsToMask) {
++    if (s && s.length >= 6) {
++      out = out.split(s).join('[SECRET_REDACTED]');
++    }
++  }
++  return out;
++}
++
++export function assertSafeId(value: string, label = 'id'): string {
++  if (!SAFE_ID_RE.test(value)) {
++    throw new Error(`Unsafe SQL identifier for ${label}: "${value}"`);
++  }
++  return value;
++}
++
++export function assertSafeUtcDate(dateStr: string): string {
++  if (!SAFE_UTC_DATE_RE.test(dateStr)) {
++    throw new Error(`Invalid UTC date format: "${dateStr}"`);
++  }
++  return dateStr;
++}
++
++export function sqlLit(val: string | number | null): string {
++  if (val === null) return 'NULL';
++  if (typeof val === 'number') {
++    if (!Number.isFinite(val)) throw new Error(`Non-finite SQL number: ${val}`);
++    return String(val);
++  }
++  if (val.includes('\0')) throw new Error('Null byte rejected in SQL literal');
++  return `'${val.replace(/'/g, "''")}'`;
++}
++
++export function extractArrayIds(items: unknown[], key = 'id'): string[] {
++  const out: string[] = [];
++  for (const item of items) {
++    if (item && typeof item === 'object') {
++      const val = (item as Record<string, unknown>)[key];
++      if (typeof val === 'string' && SAFE_ID_RE.test(val)) {
++        out.push(val);
++      }
++    }
++  }
++  return out;
++}
++
++export async function sleep(ms: number): Promise<void> {
++  if (ms <= 0) return;
++  await new Promise((resolve) => setTimeout(resolve, ms));
++}
++
++export interface PacedAdminClientOptions {
++  baseUrl: string;
++  adminToken: string;
++  transport: HttpTransport;
++  minIntervalMs?: number;
++  knownSecrets?: string[];
++}
++
++export class PacedAdminClient {
++  private readonly baseUrl: string;
++  private readonly adminToken: string;
++  private readonly transport: HttpTransport;
++  private readonly minIntervalMs: number;
++  private readonly secretMaskList: string[];
++  private lastAdminCallMs = 0;
++
++  constructor(opts: PacedAdminClientOptions) {
++    this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
++    this.adminToken = opts.adminToken;
++    this.transport = opts.transport;
++    this.minIntervalMs = opts.minIntervalMs ?? 2200;
++    this.secretMaskList = [opts.adminToken, ...(opts.knownSecrets ?? [])];
++  }
++
++  registerSecret(secret: string): void {
++    if (secret && !this.secretMaskList.includes(secret)) {
++      this.secretMaskList.push(secret);
++    }
++  }
++
++  async admin(
++    method: string,
++    path: string,
++    body?: unknown,
++  ): Promise<HttpResponseData> {
++    const elapsed = Date.now() - this.lastAdminCallMs;
++    if (this.lastAdminCallMs > 0 && elapsed < this.minIntervalMs) {
++      await sleep(this.minIntervalMs - elapsed);
++    }
++    this.lastAdminCallMs = Date.now();
++    const res = await this.transport.request(`${this.baseUrl}${path}`, {
++      method,
++      headers: {
++        authorization: `Bearer ${this.adminToken}`,
++        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
++      },
++      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
++    });
++    if (res.status === 429) {
++      const retryAfter = Number(res.headers.get('retry-after') ?? '11');
++      const waitMs = Math.min(20_000, Math.max(2000, (Number.isFinite(retryAfter) ? retryAfter : 11) * 1000));
++      await sleep(waitMs);
++      this.lastAdminCallMs = Date.now();
++      return this.transport.request(`${this.baseUrl}${path}`, {
++        method,
++        headers: {
++          authorization: `Bearer ${this.adminToken}`,
++          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
++        },
++        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
++      });
++    }
++    return res;
++  }
++
++  async gateway(
++    method: string,
++    path: string,
++    gatewayKey: string,
++    body?: unknown,
++  ): Promise<HttpResponseData> {
++    this.registerSecret(gatewayKey);
++    return this.transport.request(`${this.baseUrl}${path}`, {
++      method,
++      headers: {
++        authorization: `Bearer ${gatewayKey}`,
++        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
++      },
++      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
++    });
++  }
++
++  async publicGet(path: string): Promise<HttpResponseData> {
++    return this.transport.request(`${this.baseUrl}${path}`, { method: 'GET' });
++  }
++
++  redact(text: string): string {
++    return redactSecrets(text, this.secretMaskList);
++  }
++}
++
++export async function deleteRowsByExactIds(
++  d1: D1Executor,
++  table: string,
++  column: string,
++  ids: Iterable<string>,
++): Promise<number> {
++  if (!ALLOWED_DELETE_TABLES.has(table)) {
++    throw new Error(`Refusing deletion against non-allowlisted table "${table}".`);
++  }
++  const uniqueIds = Array.from(new Set(ids)).map((id) => assertSafeId(id, `${table}.${column}`));
++  if (uniqueIds.length === 0) return 0;
++
++  for (let i = 0; i < uniqueIds.length; i += 50) {
++    const chunk = uniqueIds.slice(i, i + 50);
++    const inList = chunk.map((id) => sqlLit(id)).join(',');
++    await d1.execute(`DELETE FROM ${table} WHERE ${column} IN (${inList});`);
++  }
++  return uniqueIds.length;
++}
++
++export interface SnapshotBudgetRow {
++  utc_date: string;
++  reserved_writes: number;
++  observed_writes: number;
++  estimated_writes: number;
++  highest_stage_alert: number;
++  updated_at: number;
++}
++
++export interface SnapshotRoutingPolicy {
++  selection_strategy: string;
++  free_only: boolean;
++  auto_routing_enabled: boolean;
++  max_total_attempts: number;
++  max_per_provider_attempts: number;
++  request_timeout_ms: number;
++  cooldown_seconds: number;
++  circuit_failure_threshold: number;
++  circuit_window_seconds: number;
++  circuit_cooldown_seconds: number;
++}
++
++export class CleanupTracker {
++  readonly modelIds = new Set<string>();
++  readonly credentialIds = new Set<string>();
++  readonly groupIds = new Set<string>();
++  readonly providerIds = new Set<string>();
++  readonly keyIds = new Set<string>();
++  readonly requestIds = new Set<string>();
++  readonly usageEventIds = new Set<string>();
++  readonly alertIds = new Set<string>();
++  readonly auditIds = new Set<string>();
++  readonly hostingMetricIds = new Set<string>();
++  readonly reservationIds = new Set<string>();
++  readonly usageDailyKeys: Array<{ date: string; providerId: string; credentialId: string }> = [];
++  readonly syntheticBudgetDates = new Set<string>();
++
++  private settingsBaseline: Record<string, unknown> | null = null;
++  private routingBaseline: SnapshotRoutingPolicy | null = null;
++  private todayBudgetDate: string | null = null;
++  private todayBudgetSnapshot: SnapshotBudgetRow | null = null;
++  private shouldRestoreTodayBudget = false;
++  private testStartedMs = Date.now();
++
++  constructor(
++    private readonly client: PacedAdminClient,
++    private readonly d1: D1Executor,
++  ) {}
++
++  markStart(): void {
++    this.testStartedMs = Date.now();
++  }
++
++  trackSettingsSnapshot(settings: Record<string, unknown>): void {
++    this.settingsBaseline = structuredClone(settings);
++  }
++
++  trackRoutingSnapshot(policy: SnapshotRoutingPolicy): void {
++    this.routingBaseline = {
++      selection_strategy: policy.selection_strategy,
++      free_only: policy.free_only,
++      auto_routing_enabled: policy.auto_routing_enabled,
++      max_total_attempts: policy.max_total_attempts,
++      max_per_provider_attempts: policy.max_per_provider_attempts,
++      request_timeout_ms: policy.request_timeout_ms,
++      cooldown_seconds: policy.cooldown_seconds,
++      circuit_failure_threshold: policy.circuit_failure_threshold,
++      circuit_window_seconds: policy.circuit_window_seconds,
++      circuit_cooldown_seconds: policy.circuit_cooldown_seconds,
++    };
++  }
++
++  async snapshotTodayBudget(utcDate: string): Promise<void> {
++    this.todayBudgetDate = assertSafeUtcDate(utcDate);
++    this.shouldRestoreTodayBudget = true;
++    const rows = await this.d1.query<Record<string, unknown>>(
++      `SELECT utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at
++       FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(this.todayBudgetDate)};`,
++    );
++    const row = rows[0];
++    this.todayBudgetSnapshot = row
++      ? {
++          utc_date: String(row.utc_date),
++          reserved_writes: Number(row.reserved_writes ?? 0),
++          observed_writes: Number(row.observed_writes ?? 0),
++          estimated_writes: Number(row.estimated_writes ?? 0),
++          highest_stage_alert: Number(row.highest_stage_alert ?? 0),
++          updated_at: Number(row.updated_at ?? 0),
++        }
++      : null;
++  }
++
++  trackUsageDailyKey(date: string, providerId: string, credentialId: string): void {
++    this.usageDailyKeys.push({
++      date: assertSafeUtcDate(date),
++      providerId: assertSafeId(providerId, 'usage_daily.provider_id'),
++      credentialId: assertSafeId(credentialId, 'usage_daily.credential_id'),
++    });
++  }
++
++  trackSyntheticBudgetDate(utcDate: string): void {
++    const clean = assertSafeUtcDate(utcDate);
++    if (clean >= '2020-01-01') {
++      throw new Error(`Synthetic budget date must be strictly historical (< 2020-01-01), got "${clean}".`);
++    }
++    this.syntheticBudgetDates.add(clean);
++  }
++
++  async discoverGeneratedRecords(options?: {
++    providerIds?: Iterable<string>;
++    credentialIds?: Iterable<string>;
++    clientIds?: Iterable<string>;
++    requestIds?: Iterable<string>;
++  }): Promise<void> {
++    const provIds = Array.from(options?.providerIds ?? this.providerIds).map((id) =>
++      assertSafeId(id, 'provider_id'),
++    );
++    const credIds = Array.from(options?.credentialIds ?? this.credentialIds).map((id) =>
++      assertSafeId(id, 'credential_id'),
++    );
++    const cliIds = Array.from(options?.clientIds ?? this.keyIds).map((id) =>
++      assertSafeId(id, 'client_id'),
++    );
++    const reqIds = Array.from(options?.requestIds ?? this.requestIds).map((id) =>
++      assertSafeId(id, 'request_id'),
++    );
++
++    const ownedResourceIds = [
++      ...provIds,
++      ...credIds,
++      ...this.groupIds,
++      ...this.modelIds,
++      ...cliIds,
++    ];
++
++    if (ownedResourceIds.length > 0) {
++      const resIn = ownedResourceIds.map((id) => sqlLit(id)).join(',');
++      const auditRows = await this.d1.query<{ id: string }>(
++        `SELECT id FROM audit_events WHERE resource_id IN (${resIn}) AND created_at >= ${this.testStartedMs - 60_000};`,
++      );
++      for (const r of auditRows) this.auditIds.add(String(r.id));
++
++      const alertRows = await this.d1.query<{ id: string }>(
++        `SELECT id FROM alert_events WHERE resource_id IN (${resIn}) AND created_at >= ${this.testStartedMs - 60_000};`,
++      );
++      for (const r of alertRows) this.alertIds.add(String(r.id));
++    }
++
++    if (cliIds.length > 0) {
++      const cliIn = cliIds.map((id) => sqlLit(id)).join(',');
++      const gwRows = await this.d1.query<{ id: string }>(
++        `SELECT id FROM gateway_requests WHERE client_id IN (${cliIn});`,
++      );
++      for (const r of gwRows) {
++        const rid = String(r.id);
++        this.requestIds.add(rid);
++        reqIds.push(rid);
++      }
++      const ueRows = await this.d1.query<{
++        id: string;
++        provider_id: string | null;
++        credential_id: string | null;
++        created_at: number;
++      }>(`SELECT id, provider_id, credential_id, created_at FROM usage_events WHERE client_id IN (${cliIn});`);
++      for (const r of ueRows) {
++        this.usageEventIds.add(String(r.id));
++        if (r.provider_id && r.credential_id) {
++          this.trackUsageDailyKey(
++            new Date(Number(r.created_at)).toISOString().slice(0, 10),
++            String(r.provider_id),
++            String(r.credential_id),
++          );
++        }
++      }
++    }
++
++    if (reqIds.length > 0) {
++      const reqIn = Array.from(new Set(reqIds))
++        .map((id) => sqlLit(id))
++        .join(',');
++      const rsvRows = await this.d1.query<{ id: string }>(
++        `SELECT id FROM d1_write_reservations WHERE request_id IN (${reqIn});`,
++      );
++      for (const r of rsvRows) this.reservationIds.add(String(r.id));
++      const ueByReq = await this.d1.query<{
++        id: string;
++        provider_id: string | null;
++        credential_id: string | null;
++        created_at: number;
++      }>(`SELECT id, provider_id, credential_id, created_at FROM usage_events WHERE request_id IN (${reqIn});`);
++      for (const r of ueByReq) {
++        this.usageEventIds.add(String(r.id));
++        if (r.provider_id && r.credential_id) {
++          this.trackUsageDailyKey(
++            new Date(Number(r.created_at)).toISOString().slice(0, 10),
++            String(r.provider_id),
++            String(r.credential_id),
++          );
++        }
++      }
++    }
++  }
++
++  async cleanupAll(): Promise<void> {
++    const errors: string[] = [];
++    const runStep = async (label: string, fn: () => Promise<void>) => {
++      try {
++        await fn();
++      } catch (err) {
++        errors.push(`${label}: ${this.client.redact(err instanceof Error ? err.message : String(err))}`);
++      }
++    };
++
++    await runStep('discover_generated_records', () => this.discoverGeneratedRecords());
++
++    // Delete entities in FK-safe order via exact tracked IDs
++    await runStep('delete_models', () => deleteRowsByExactIds(this.d1, 'models', 'id', this.modelIds).then(() => {}));
++    await runStep('delete_credentials', () => deleteRowsByExactIds(this.d1, 'credentials', 'id', this.credentialIds).then(() => {}));
++    await runStep('delete_groups', async () => {
++      for (const gid of this.groupIds) {
++        const res = await this.client.admin('DELETE', `/admin/v1/groups/${gid}`);
++        if (res.status !== 200 && res.status !== 404) {
++          await deleteRowsByExactIds(this.d1, 'fallback_groups', 'id', [gid]);
++        }
++      }
++    });
++    await runStep('delete_providers', () => deleteRowsByExactIds(this.d1, 'providers', 'id', this.providerIds).then(() => {}));
++    await runStep('delete_keys', () => deleteRowsByExactIds(this.d1, 'gateway_clients', 'id', this.keyIds).then(() => {}));
++    await runStep('delete_usage_events', () => deleteRowsByExactIds(this.d1, 'usage_events', 'id', this.usageEventIds).then(() => {}));
++    await runStep('delete_gateway_requests', () => deleteRowsByExactIds(this.d1, 'gateway_requests', 'id', this.requestIds).then(() => {}));
++    await runStep('delete_alerts', () => deleteRowsByExactIds(this.d1, 'alert_events', 'id', this.alertIds).then(() => {}));
++    await runStep('delete_audits', () => deleteRowsByExactIds(this.d1, 'audit_events', 'id', this.auditIds).then(() => {}));
++    await runStep('delete_hosting_metrics', () => deleteRowsByExactIds(this.d1, 'hosting_metrics', 'id', this.hostingMetricIds).then(() => {}));
++    await runStep('delete_reservations', () => deleteRowsByExactIds(this.d1, 'd1_write_reservations', 'id', this.reservationIds).then(() => {}));
++
++    await runStep('delete_usage_daily', async () => {
++      const seen = new Set<string>();
++      for (const k of this.usageDailyKeys) {
++        const dedup = `${k.date}|${k.providerId}|${k.credentialId}`;
++        if (seen.has(dedup)) continue;
++        seen.add(dedup);
++        await this.d1.execute(
++          `DELETE FROM usage_daily WHERE date = ${sqlLit(k.date)} AND provider_id = ${sqlLit(k.providerId)} AND credential_id = ${sqlLit(k.credentialId)};`,
++        );
++      }
++    });
++
++    await runStep('delete_synthetic_budget_dates', async () => {
++      for (const d of this.syntheticBudgetDates) {
++        await this.d1.execute(`DELETE FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(d)};`);
++      }
++    });
++
++    if (this.shouldRestoreTodayBudget && this.todayBudgetDate) {
++      const utcDate = this.todayBudgetDate;
++      const snap = this.todayBudgetSnapshot;
++      await runStep('restore_today_budget', async () => {
++        if (!snap) {
++          await this.d1.execute(`DELETE FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(utcDate)};`);
++        } else {
++          await this.d1.execute(
++            `UPDATE d1_write_budget_daily SET
++               reserved_writes = ${sqlLit(snap.reserved_writes)},
++               observed_writes = ${sqlLit(snap.observed_writes)},
++               estimated_writes = ${sqlLit(snap.estimated_writes)},
++               highest_stage_alert = ${sqlLit(snap.highest_stage_alert)},
++               updated_at = ${sqlLit(snap.updated_at)}
++             WHERE utc_date = ${sqlLit(utcDate)};`,
++          );
++        }
++      });
++    }
++
++    if (this.routingBaseline) {
++      const routing = this.routingBaseline;
++      await runStep('restore_routing_policy', async () => {
++        const rRes = await this.client.admin('PATCH', '/admin/v1/routing', routing);
++        assert(rRes.status === 200, `Failed to restore routing policy: HTTP ${rRes.status}`);
++      });
++    }
++
++    if (this.settingsBaseline) {
++      const base = this.settingsBaseline;
++      await runStep('restore_settings_exact', async () => {
++        const keysToRestore = [
++          'security.d1_write_guard_enabled',
++          'security.provider_host_allowlist',
++          'plan.d1',
++          'gateway.default_rate_limit_per_min',
++          'admin.default_rate_limit_per_min',
++        ];
++        const updates: Record<string, unknown> = {};
++        for (const k of keysToRestore) {
++          if (Object.prototype.hasOwnProperty.call(base, k)) {
++            updates[k] = base[k];
++          }
++        }
++        if (Object.keys(updates).length > 0) {
++          const res = await this.client.admin('PATCH', '/admin/v1/settings', { updates });
++          assert(res.status === 200, `Failed to restore exact settings: HTTP ${res.status}`);
++        }
++      });
++    }
++
++    if (errors.length > 0) {
++      throw new Error(`Staging cleanup/restoration failed (${errors.length} error(s)):\n${errors.join('\n')}`);
++    }
++  }
++}
++
++export async function verifyLiveStagingPreflightGate(
++  client: PacedAdminClient,
++  d1: D1Executor,
++): Promise<void> {
++  await d1.verifyDatabaseIdentity(EXPECTED_STAGING_D1_NAME, EXPECTED_STAGING_D1_UUID);
++  const diag = await client.admin('GET', '/admin/v1/diagnostics');
++  assert(diag.status === 200, `GET /admin/v1/diagnostics expected 200, got ${diag.status}`);
++  const data = diag.json?.data as Record<string, unknown> | undefined;
++  assert(data?.environment === 'staging', `Expected staging environment, got "${String(data?.environment)}"`);
++}
++
++export function newProbeId(prefix: string): string {
++  const webCrypto = (globalThis as unknown as { crypto?: { randomUUID(): string } }).crypto;
++  if (!webCrypto?.randomUUID) {
++    throw new Error('Web Crypto randomUUID() is unavailable in this runtime.');
++  }
++  return `${prefix}_p1b_${webCrypto.randomUUID().slice(0, 12)}`;
++}
+diff --git a/backend/scripts/phase1b-staging/job-c-admin.ts b/backend/scripts/phase1b-staging/job-c-admin.ts
+new file mode 100644
+index 0000000..3de7a27
+--- /dev/null
++++ b/backend/scripts/phase1b-staging/job-c-admin.ts
+@@ -0,0 +1,308 @@
++import {
++  assert,
++  CleanupTracker,
++  newProbeId,
++  PacedAdminClient,
++  sqlLit,
++  verifyLiveStagingPreflightGate,
++  type D1Executor,
++} from './common.js';
++
++export interface JobCAdminOptions {
++  enableAnalyticsRefreshTest?: boolean;
++}
++
++export interface JobCResult {
++  passed: string[];
++  analyticsRefreshExecuted: boolean;
++}
++
++export async function runJobCAdminTests(
++  client: PacedAdminClient,
++  d1: D1Executor,
++  options: JobCAdminOptions = {},
++): Promise<JobCResult> {
++  const tracker = new CleanupTracker(client, d1);
++  tracker.markStart();
++  const passed: string[] = [];
++  let analyticsRefreshExecuted = false;
++
++  try {
++    await verifyLiveStagingPreflightGate(client, d1);
++    const settingsRes = await client.admin('GET', '/admin/v1/settings');
++    assert(settingsRes.status === 200, `GET /settings expected 200, got ${settingsRes.status}`);
++    const origSettings = (settingsRes.json?.data ?? {}) as Record<string, unknown>;
++    tracker.trackSettingsSnapshot(origSettings);
++
++    const origAllowlist = Array.isArray(origSettings['security.provider_host_allowlist'])
++      ? (origSettings['security.provider_host_allowlist'] as string[])
++      : [];
++    if (origAllowlist.length > 0) {
++      const alRes = await client.admin('PATCH', '/admin/v1/settings', {
++        updates: {
++          'security.provider_host_allowlist': Array.from(
++            new Set([...origAllowlist, 'api.example.com', 'custom.example.com']),
++          ),
++        },
++      });
++      assert(alRes.status === 200, `Failed to extend allowlist for Job C probes: ${alRes.status}`);
++    }
++
++    const health = await client.publicGet('/health');
++    assert(health.status === 200 && health.json?.status === 'ok', 'GET /health failed');
++    passed.push('health_ok');
++
++    // C1 & C2 & C3: Seed tagged gateway_requests, usage_daily, usage_events, audit_events across synthetic dates + same-ms ties
++    const dayOldMs = Date.UTC(1999, 11, 1, 10, 0, 0);
++    const dayNewMs = Date.UTC(1999, 11, 10, 12, 0, 0);
++    const sinceFilterMs = Date.UTC(1999, 11, 5, 0, 0, 0);
++    const tieTs = dayNewMs;
++
++    const pOld = newProbeId('prv');
++    const pNew = newProbeId('prv');
++    const cOld = newProbeId('crd');
++    const cNew = newProbeId('crd');
++    const keyC = await client.admin('POST', '/admin/v1/keys', {
++      label: newProbeId('key'),
++      rate_limit_per_min: 60,
++    });
++    assert(keyC.status === 201, `POST /keys failed: ${keyC.status}`);
++    const keyData = keyC.json?.data as { id: string; key: string };
++    tracker.keyIds.add(keyData.id);
++    client.registerSecret(keyData.key);
++
++    // Track synthetic usage_daily keys strictly before inserting
++    tracker.trackUsageDailyKey('1999-12-01', pOld, cOld);
++    tracker.trackUsageDailyKey('1999-12-10', pNew, cNew);
++
++    await d1.execute(`
++      INSERT INTO usage_daily (
++        date, provider_id, credential_id, attempts_count, success_count, failure_count,
++        provider_rate_limit_count, provider_input_tokens, provider_output_tokens,
++        provider_total_tokens, estimated_input_tokens, estimated_output_tokens,
++        estimated_total_tokens, updated_at
++      ) VALUES
++      ('1999-12-01', ${sqlLit(pOld)}, ${sqlLit(cOld)}, 3, 3, 0, 0, 100, 0, 100, 0, 0, 0, ${dayOldMs}),
++      ('1999-12-10', ${sqlLit(pNew)}, ${sqlLit(cNew)}, 4, 3, 1, 0, 200, 0, 200, 0, 0, 0, ${dayNewMs});
++    `);
++
++    const ueIds = [newProbeId('ue1'), newProbeId('ue2'), newProbeId('ue3'), newProbeId('ue4')].sort();
++    for (const ueid of ueIds) tracker.usageEventIds.add(ueid);
++    await d1.execute(`
++      INSERT INTO usage_events (
++        id, request_id, attempt_no, client_id, provider_id, credential_id,
++        model_group_public_id, model_upstream_id, status, http_status, error_code,
++        retryable, input_tokens, output_tokens, total_tokens, token_source, duration_ms, created_at
++      ) VALUES
++      (${sqlLit(ueIds[0]!)}, 'req_sum_old', 1, ${sqlLit(keyData.id)}, ${sqlLit(pOld)}, ${sqlLit(cOld)}, 'p1b-old', 'up', 'success', 200, NULL, 0, 10, 0, 10, 'provider_reported', 10, ${dayOldMs}),
++      (${sqlLit(ueIds[1]!)}, 'req_sum_1', 1, ${sqlLit(keyData.id)}, ${sqlLit(pNew)}, ${sqlLit(cNew)}, 'p1b-new', 'up', 'success', 200, NULL, 0, 20, 0, 20, 'provider_reported', 10, ${tieTs}),
++      (${sqlLit(ueIds[2]!)}, 'req_sum_2', 1, ${sqlLit(keyData.id)}, ${sqlLit(pNew)}, ${sqlLit(cNew)}, 'p1b-new', 'up', 'error', 502, 'provider_error', 1, 0, 0, 0, 'unavailable', 10, ${tieTs}),
++      (${sqlLit(ueIds[3]!)}, 'req_sum_3', 1, ${sqlLit(keyData.id)}, ${sqlLit(pNew)}, ${sqlLit(cNew)}, 'p1b-new', 'up', 'success', 200, NULL, 0, 30, 0, 30, 'provider_reported', 10, ${tieTs});
++    `);
++
++    // Usage summary ?since= check across all 4 group_by options
++    for (const gb of ['day', 'provider', 'credential', 'model'] as const) {
++      const sumRes = await client.admin(
++        'GET',
++        `/admin/v1/usage/summary?group_by=${gb}&since=${sinceFilterMs}`,
++      );
++      assert(sumRes.status === 200, `usage/summary group_by=${gb} failed`);
++      const items = (sumRes.json?.data as { items: Array<Record<string, unknown>> }).items;
++      const serialized = JSON.stringify(items);
++      assert(!serialized.includes('1999-12-01'), `${gb} leaked old 1999-12-01 row`);
++      assert(!serialized.includes(pOld) && !serialized.includes(cOld) && !serialized.includes('p1b-old'), `${gb} leaked old provider/model`);
++    }
++    passed.push('usage_summary_since_all_group_bys');
++
++    // Gateway requests pagination + filters
++    const reqIds = [newProbeId('rq1'), newProbeId('rq2'), newProbeId('rq3'), newProbeId('rq4')].sort();
++    for (const rid of reqIds) tracker.requestIds.add(rid);
++    await d1.execute(`
++      INSERT INTO gateway_requests (
++        id, client_id, model_requested, model_resolved, status,
++        http_status, attempts, error_code, duration_ms, created_at
++      ) VALUES
++      (${sqlLit(reqIds[0]!)}, ${sqlLit(keyData.id)}, 'm-a', 'p1b-old', 'client_error', 404, 0, 'model_not_found', 5, ${dayOldMs}),
++      (${sqlLit(reqIds[1]!)}, ${sqlLit(keyData.id)}, 'auto', 'p1b-new', 'provider_error', 502, 2, 'provider_error', 55, ${tieTs}),
++      (${sqlLit(reqIds[2]!)}, ${sqlLit(keyData.id)}, 'auto', 'p1b-new', 'success', 200, 1, NULL, 40, ${tieTs}),
++      (${sqlLit(reqIds[3]!)}, ${sqlLit(keyData.id)}, 'auto', 'p1b-new', 'success', 200, 1, NULL, 30, ${tieTs + 10});
++    `);
++
++    const rqFiltered = await client.admin(
++      'GET',
++      `/admin/v1/requests?status=success&client_id=${encodeURIComponent(keyData.id)}&model=p1b-new&since=${sinceFilterMs}&limit=1`,
++    );
++    assert(rqFiltered.status === 200, 'GET /requests filtered failed');
++    const rqP1 = rqFiltered.json?.data as { items: Array<{ request_id: string }>; next_cursor: string | null };
++    assert(rqP1.items[0]?.request_id === reqIds[3], 'Requests filter ordering mismatch');
++    assert(rqP1.next_cursor !== null && rqP1.next_cursor.includes(':'), 'Missing composite next_cursor on /requests');
++    const rqFiltered2 = await client.admin(
++      'GET',
++      `/admin/v1/requests?status=success&client_id=${encodeURIComponent(keyData.id)}&model=p1b-new&since=${sinceFilterMs}&limit=1&cursor=${encodeURIComponent(rqP1.next_cursor)}`,
++    );
++    const rqP2 = rqFiltered2.json?.data as { items: Array<{ request_id: string }>; next_cursor: string | null };
++    assert(rqP2.items[0]?.request_id === reqIds[2] && rqP2.next_cursor === null, 'Requests page 2 cursor mismatch');
++
++    const badReqStatus = await client.admin('GET', '/admin/v1/requests?status=bogus');
++    assert(badReqStatus.status === 422, 'Expected 422 for invalid status filter');
++    passed.push('requests_pagination_and_filters');
++
++    // Composite (created_at, id) pagination across usage_events and audit_events ties
++    const audIds = [newProbeId('ad1'), newProbeId('ad2'), newProbeId('ad3')].sort();
++    for (const aid of audIds) tracker.auditIds.add(aid);
++    await d1.execute(`
++      INSERT INTO audit_events (id, actor, action, resource_type, resource_id, safe_metadata_json, created_at)
++      VALUES
++      (${sqlLit(audIds[0]!)}, 'owner', 'key.update', 'gateway_client', ${sqlLit(keyData.id)}, '{}', ${tieTs}),
++      (${sqlLit(audIds[1]!)}, 'owner', 'key.update', 'gateway_client', ${sqlLit(keyData.id)}, '{}', ${tieTs}),
++      (${sqlLit(audIds[2]!)}, 'owner', 'key.update', 'gateway_client', ${sqlLit(keyData.id)}, '{}', ${tieTs});
++    `);
++
++    const pageCollect = async (base: string, targetIds: string[]): Promise<string[]> => {
++      const collected: string[] = [];
++      let cursor: string | null = null;
++      for (let i = 0; i < 15; i += 1) {
++        const path = cursor ? `${base}&cursor=${encodeURIComponent(cursor)}` : base;
++        const r = await client.admin('GET', path);
++        assert(r.status === 200, `Pagination request failed on ${base}`);
++        const d = r.json?.data as { items: Array<{ id: string }>; next_cursor: string | null };
++        for (const item of d.items) {
++          if (targetIds.includes(item.id)) collected.push(item.id);
++        }
++        if (d.next_cursor === null || collected.length >= targetIds.length) break;
++        cursor = d.next_cursor;
++      }
++      return collected;
++    };
++
++    const collectedUe = await pageCollect('/admin/v1/usage/events?limit=2', ueIds);
++    assert(collectedUe.length === ueIds.length && new Set(collectedUe).size === ueIds.length, 'Usage events same-ms tie skipped/duplicated');
++    const collectedAud = await pageCollect('/admin/v1/audit?limit=2', audIds);
++    assert(collectedAud.length === audIds.length && new Set(collectedAud).size === audIds.length, 'Audit events same-ms tie skipped/duplicated');
++    const badCursor = await client.admin('GET', '/admin/v1/audit?cursor=123:');
++    assert(badCursor.status === 422, 'Expected 422 on malformed composite cursor');
++    passed.push('composite_cursor_pagination');
++
++    // C4: PATCH /keys/:id + revoked key re-enable 409 guard
++    const kDisable = await client.admin('PATCH', `/admin/v1/keys/${keyData.id}`, {
++      label: 'p1b-renamed',
++      rate_limit_per_min: 120,
++      enabled: false,
++    });
++    assert(kDisable.status === 200, 'PATCH /keys/:id disable failed');
++    assert((kDisable.json?.data as Record<string, unknown>).enabled === false, 'Key did not disable');
++    assert(!JSON.stringify(kDisable.json).includes('key_hash'), 'Key DTO leaked key_hash');
++    assert((await client.gateway('GET', '/v1/models', keyData.key)).status === 401, 'Disabled key must fail /v1/models');
++
++    const kEnable = await client.admin('PATCH', `/admin/v1/keys/${keyData.id}`, { enabled: true });
++    assert(kEnable.status === 200, 'PATCH /keys/:id re-enable failed');
++    assert((await client.gateway('GET', '/v1/models', keyData.key)).status === 200, 'Re-enabled non-revoked key failed /v1/models');
++
++    const kRevoke = await client.admin('POST', `/admin/v1/keys/${keyData.id}/revoke`);
++    assert(kRevoke.status === 200, 'Key revoke failed');
++    const kRevokedPatch = await client.admin('PATCH', `/admin/v1/keys/${keyData.id}`, { enabled: true });
++    assert(kRevokedPatch.status === 409, `Expected 409 re-enabling revoked key, got ${kRevokedPatch.status}`);
++    passed.push('key_update_and_revoked_guard');
++
++    // C5: Provider last_failure_at + POST /providers/:id/reset-health
++    const pResetRes = await client.admin('POST', '/admin/v1/providers', {
++      name: newProbeId('PrvReset'),
++      base_url: 'https://api.example.com/v1',
++      adapter_type: 'openai_compatible',
++      auth_type: 'bearer',
++    });
++    assert(pResetRes.status === 201, 'Create reset test provider failed');
++    const resetProvId = String((pResetRes.json?.data as Record<string, unknown>).id);
++    tracker.providerIds.add(resetProvId);
++
++    const failTs = Date.now() - 2000;
++    await d1.execute(`
++      UPDATE providers SET
++        health_status = 'cooldown',
++        consecutive_failures = 3,
++        circuit_open_until = ${Date.now() + 120_000},
++        last_error_code = 'provider_error',
++        last_failure_at = ${failTs}
++      WHERE id = ${sqlLit(resetProvId)};
++    `);
++    const pBefore = await client.admin('GET', `/admin/v1/providers/${resetProvId}`);
++    assert((pBefore.json?.data as Record<string, unknown>).last_failure_at === failTs, 'last_failure_at missing from ProviderDto');
++
++    const resetDone = await client.admin('POST', `/admin/v1/providers/${resetProvId}/reset-health`);
++    assert(resetDone.status === 200, 'POST /providers/:id/reset-health failed');
++    const rd = resetDone.json?.data as Record<string, unknown>;
++    assert(
++      rd.health_status === 'unknown' &&
++        rd.consecutive_failures === 0 &&
++        rd.circuit_open_until === null &&
++        rd.last_failure_at === null,
++      'Provider health reset state mismatch',
++    );
++    passed.push('provider_reset_health_and_last_failure_at');
++
++    // C6: generic_http unsupported /test (provider & credential)
++    const pGen = await client.admin('POST', '/admin/v1/providers', {
++      name: newProbeId('PrvGen'),
++      base_url: 'https://custom.example.com',
++      adapter_type: 'generic_http',
++      auth_type: 'custom_header',
++      auth_header_name: 'x-api-key',
++    });
++    assert(pGen.status === 201, 'Create generic_http provider failed');
++    const genProvId = String((pGen.json?.data as Record<string, unknown>).id);
++    tracker.providerIds.add(genProvId);
++
++    const cGen = await client.admin('POST', `/admin/v1/providers/${genProvId}/credentials`, {
++      label: 'gen-probe',
++      secret: 'probe-secret-value-1234',
++    });
++    assert(cGen.status === 201, 'Create generic_http credential failed');
++    const genCredId = String((cGen.json?.data as Record<string, unknown>).id);
++    tracker.credentialIds.add(genCredId);
++
++    const pGenTest = await client.admin('POST', `/admin/v1/providers/${genProvId}/test`);
++    const cGenTest = await client.admin('POST', `/admin/v1/credentials/${genCredId}/test`);
++    for (const r of [pGenTest, cGenTest]) {
++      assert(r.status === 200, 'Expected 200 on unsupported generic_http test');
++      const d = r.json?.data as Record<string, unknown>;
++      assert(d.ok === false && d.supported === false && d.outcome === 'unsupported', 'Expected non-mutating unsupported outcome');
++    }
++    const genCredAfter = await d1.query<{ health_status: string; last_tested_at: number | null }>(
++      `SELECT health_status, last_tested_at FROM credentials WHERE id = ${sqlLit(genCredId)};`,
++    );
++    assert(genCredAfter[0]?.health_status === 'unknown' && genCredAfter[0]?.last_tested_at === null, 'generic_http mutated credential health');
++    passed.push('generic_http_non_mutating_test');
++
++    // C7: Hosting worker_subrequests_daily
++    if (options.enableAnalyticsRefreshTest) {
++      const hRef = await client.admin('POST', '/admin/v1/hosting/refresh');
++      assert(hRef.status === 200, 'POST /hosting/refresh failed');
++      analyticsRefreshExecuted = true;
++    } else {
++      const hmtId = newProbeId('hmt');
++      tracker.hostingMetricIds.add(hmtId);
++      await d1.execute(`
++        INSERT INTO hosting_metrics (
++          id, metric_name, metric_value, unit, status, source, coverage,
++          period_start, period_end, observed_at, note
++        ) VALUES (
++          ${sqlLit(hmtId)}, 'worker_subrequests_daily', 321, 'subrequests',
++          'cloudflare_reported', 'cloudflare_api', 'account_wide',
++          ${Date.now() - 3600_000}, ${Date.now()}, ${Date.now()}, 'p1b_staging_probe'
++        );
++      `);
++    }
++    const hosting = await client.admin('GET', '/admin/v1/hosting');
++    assert(hosting.status === 200, 'GET /hosting failed');
++    const ws = (hosting.json?.data as Record<string, unknown>).worker_subrequests_daily as Record<string, unknown>;
++    assert(ws && typeof ws.source === 'string' && typeof ws.status === 'string', 'Missing worker_subrequests_daily MetricEnvelope');
++    if (!options.enableAnalyticsRefreshTest) {
++      assert(ws.value === 321 && ws.unit === 'subrequests', 'Seeded worker_subrequests_daily value mismatch');
++    }
++    passed.push('hosting_worker_subrequests_daily');
++
++    return { passed, analyticsRefreshExecuted };
++  } finally {
++    await tracker.cleanupAll();
++  }
++}
+diff --git a/backend/scripts/phase1b-staging/job-d-provider.ts b/backend/scripts/phase1b-staging/job-d-provider.ts
+new file mode 100644
+index 0000000..5e73a53
+--- /dev/null
++++ b/backend/scripts/phase1b-staging/job-d-provider.ts
+@@ -0,0 +1,399 @@
++import {
++  assert,
++  CleanupTracker,
++  newProbeId,
++  PacedAdminClient,
++  verifyLiveStagingPreflightGate,
++  type D1Executor,
++} from './common.js';
++
++export type DisposableProviderName = 'openrouter' | 'groq' | 'gemini' | 'cerebras';
++
++export interface DisposableProviderConfig {
++  apiKey: string;
++  baseUrl?: string;
++  modelId?: string;
++}
++
++export interface JobDProviderOptions {
++  mockBaseUrl: string;
++  disposableKeys?: Partial<Record<DisposableProviderName, DisposableProviderConfig>>;
++  allowInsecureLocalMockForUnitTest?: boolean;
++}
++
++export interface JobDResult {
++  mockPassed: string[];
++  waf403ObservedBehavior: string;
++  disposableProviders: Record<string, 'PASS' | 'SKIPPED'>;
++}
++
++function validateMockOrigin(rawUrl: string, allowInsecureLocalForUnitTest = false): URL {
++  const parsed = new URL(rawUrl);
++  if (allowInsecureLocalForUnitTest) return parsed;
++  assert(parsed.protocol === 'https:', `Mock provider base URL must use HTTPS, got "${parsed.protocol}"`);
++  assert(
++    parsed.port === '' || parsed.port === '443',
++    `Mock provider base URL must use default HTTPS port 443, got "${parsed.port}"`,
++  );
++  return parsed;
++}
++
++export async function runJobDProviderTests(
++  client: PacedAdminClient,
++  d1: D1Executor,
++  options: JobDProviderOptions,
++): Promise<JobDResult> {
++  const tracker = new CleanupTracker(client, d1);
++  tracker.markStart();
++  const mockPassed: string[] = [];
++  const disposableProviders: Record<string, 'PASS' | 'SKIPPED'> = {
++    openrouter: 'SKIPPED',
++    groq: 'SKIPPED',
++    gemini: 'SKIPPED',
++    cerebras: 'SKIPPED',
++  };
++  let waf403ObservedBehavior = 'not_run';
++
++  const mockOrigin = validateMockOrigin(options.mockBaseUrl, options.allowInsecureLocalMockForUnitTest);
++  const mockRoot = options.mockBaseUrl.replace(/\/+$/, '');
++  const mockHost = mockOrigin.hostname.toLowerCase();
++
++  try {
++    await verifyLiveStagingPreflightGate(client, d1);
++
++    const [settingsRes, routingRes] = await Promise.all([
++      client.admin('GET', '/admin/v1/settings'),
++      client.admin('GET', '/admin/v1/routing'),
++    ]);
++    assert(settingsRes.status === 200, `GET /settings failed: ${settingsRes.status}`);
++    assert(routingRes.status === 200, `GET /routing failed: ${routingRes.status}`);
++
++    const origSettings = (settingsRes.json?.data ?? {}) as Record<string, unknown>;
++    tracker.trackSettingsSnapshot(origSettings);
++    tracker.trackRoutingSnapshot(routingRes.json?.data as never);
++
++    // Temporarily extend allowlist if previously constrained (or add mock + .invalid explicitly for explicit test isolation)
++    const origAllowlist = Array.isArray(origSettings['security.provider_host_allowlist'])
++      ? (origSettings['security.provider_host_allowlist'] as string[])
++      : [];
++    const tempAllowlist = Array.from(
++      new Set([
++        ...origAllowlist,
++        mockHost,
++        'nonexistent-p1b-probe.invalid',
++        ...(options.disposableKeys?.openrouter ? ['openrouter.ai'] : []),
++        ...(options.disposableKeys?.groq ? ['api.groq.com'] : []),
++        ...(options.disposableKeys?.gemini ? ['generativelanguage.googleapis.com'] : []),
++        ...(options.disposableKeys?.cerebras ? ['api.cerebras.ai'] : []),
++      ]),
++    );
++    if (origAllowlist.length > 0) {
++      const alRes = await client.admin('PATCH', '/admin/v1/settings', {
++        updates: { 'security.provider_host_allowlist': tempAllowlist },
++      });
++      assert(alRes.status === 200, `Failed to extend allowlist: ${alRes.status}`);
++    }
++
++    const createProvWithCred = async (params: {
++      name: string;
++      baseUrl: string;
++      adapterType?: 'openai_compatible' | 'gemini';
++      authType?: 'bearer' | 'x_goog_api_key';
++      secret: string;
++      priority?: number;
++      timeoutMs?: number;
++    }) => {
++      client.registerSecret(params.secret);
++      const pRes = await client.admin('POST', '/admin/v1/providers', {
++        name: params.name,
++        base_url: params.baseUrl,
++        adapter_type: params.adapterType ?? 'openai_compatible',
++        auth_type: params.authType ?? 'bearer',
++        priority: params.priority ?? 10,
++        timeout_ms: params.timeoutMs ?? 15_000,
++      });
++      assert(pRes.status === 201, `Create provider ${params.name} failed: ${pRes.status}`);
++      const provId = String((pRes.json?.data as Record<string, unknown>).id);
++      tracker.providerIds.add(provId);
++
++      const cRes = await client.admin('POST', `/admin/v1/providers/${provId}/credentials`, {
++        label: `${params.name}-cred`,
++        secret: params.secret,
++      });
++      assert(cRes.status === 201, `Create credential for ${params.name} failed: ${cRes.status}`);
++      const credId = String((cRes.json?.data as Record<string, unknown>).id);
++      tracker.credentialIds.add(credId);
++      assert(!JSON.stringify(cRes.json).includes(params.secret), 'Credential create leaked plaintext secret');
++      return { provId, credId };
++    };
++
++    // Mock classification scenarios (each uses an isolated provider + credential)
++    const runCredOutcomeTest = async (params: {
++      label: string;
++      baseUrl: string;
++      expectedOutcome: string;
++      expectedHealth: string;
++      expectedStatus?: number;
++      expectedRetryAfter?: number;
++      timeoutMs?: number;
++    }) => {
++      const { credId } = await createProvWithCred({
++        name: newProbeId(`Mock-${params.label}`),
++        baseUrl: params.baseUrl,
++        secret: `sk-mock-${params.label}-00000000`,
++        timeoutMs: params.timeoutMs ?? 10_000,
++      });
++      const tRes = await client.admin('POST', `/admin/v1/credentials/${credId}/test`);
++      assert(tRes.status === 200, `Credential test ${params.label} HTTP error: ${tRes.status}`);
++      const data = tRes.json?.data as Record<string, unknown>;
++      assert(data.ok === false && data.supported === true, `${params.label} unexpected ok/supported`);
++      assert(
++        data.outcome === params.expectedOutcome,
++        `${params.label}: expected outcome="${params.expectedOutcome}", got "${String(data.outcome)}"`,
++      );
++      if (params.expectedStatus !== undefined) {
++        assert(data.provider_status === params.expectedStatus, `${params.label} status mismatch`);
++      }
++      if (params.expectedRetryAfter !== undefined) {
++        assert(data.retry_after_seconds === params.expectedRetryAfter, `${params.label} retry_after mismatch`);
++      }
++      const cred = data.credential as Record<string, unknown>;
++      assert(
++        cred.health_status === params.expectedHealth,
++        `${params.label}: expected health="${params.expectedHealth}", got "${String(cred.health_status)}"`,
++      );
++      mockPassed.push(params.label);
++      return credId;
++    };
++
++    await runCredOutcomeTest({
++      label: '401',
++      baseUrl: `${mockRoot}/s/401`,
++      expectedOutcome: 'auth_failed',
++      expectedHealth: 'invalid',
++      expectedStatus: 401,
++    });
++
++    // Provider-specific 403 case A: JSON permission denied
++    await runCredOutcomeTest({
++      label: '403-json',
++      baseUrl: `${mockRoot}/s/403-json`,
++      expectedOutcome: 'auth_failed',
++      expectedHealth: 'invalid',
++      expectedStatus: 403,
++    });
++
++    // Provider-specific 403 case B: WAF / CDN challenge HTML 403
++    await runCredOutcomeTest({
++      label: '403-waf',
++      baseUrl: `${mockRoot}/s/403-waf`,
++      expectedOutcome: 'auth_failed',
++      expectedHealth: 'invalid',
++      expectedStatus: 403,
++    });
++    waf403ObservedBehavior = 'verified_maps_403_waf_to_auth_failed_invalid_per_current_adapter_rule';
++
++    await runCredOutcomeTest({
++      label: '429',
++      baseUrl: `${mockRoot}/s/429`,
++      expectedOutcome: 'rate_limited',
++      expectedHealth: 'cooldown',
++      expectedStatus: 429,
++      expectedRetryAfter: 45,
++    });
++
++    await runCredOutcomeTest({
++      label: '503',
++      baseUrl: `${mockRoot}/s/503`,
++      expectedOutcome: 'upstream_unavailable',
++      expectedHealth: 'degraded',
++      expectedStatus: 503,
++    });
++
++    await runCredOutcomeTest({
++      label: 'timeout',
++      baseUrl: `${mockRoot}/s/timeout`,
++      expectedOutcome: 'timeout',
++      expectedHealth: 'degraded',
++      timeoutMs: 1000,
++    });
++
++    await runCredOutcomeTest({
++      label: 'network-error',
++      baseUrl: 'https://nonexistent-p1b-probe.invalid/v1',
++      expectedOutcome: 'network_error',
++      expectedHealth: 'degraded',
++    });
++
++    // Circuit Breaker + Fallback + SSE end-to-end via mock
++    const rPatch = await client.admin('PATCH', '/admin/v1/routing', {
++      free_only: false,
++      circuit_failure_threshold: 2,
++      circuit_window_seconds: 300,
++      circuit_cooldown_seconds: 300,
++      max_total_attempts: 3,
++      selection_strategy: 'priority',
++    });
++    assert(rPatch.status === 200, `PATCH /routing failed: ${rPatch.status}`);
++
++    const p1 = await createProvWithCred({
++      name: newProbeId('CbFail503'),
++      baseUrl: `${mockRoot}/s/503`,
++      secret: 'sk-mock-cb-p1-00000000',
++      priority: 1,
++    });
++    const p2 = await createProvWithCred({
++      name: newProbeId('CbHealthy'),
++      baseUrl: `${mockRoot}/s/ok`,
++      secret: 'sk-mock-cb-p2-00000000',
++      priority: 2,
++    });
++
++    const gRes = await client.admin('POST', '/admin/v1/groups', {
++      public_id: newProbeId('p1b-mock-cb'),
++      display_name: 'Phase 1B Mock CB',
++      required_capabilities: { text_chat: true, streaming: true },
++    });
++    assert(gRes.status === 201, `Create group failed: ${gRes.status}`);
++    const grp = gRes.json?.data as { id: string; public_id: string };
++    tracker.groupIds.add(grp.id);
++
++    for (const [provId, upModel] of [
++      [p1.provId, 'mock-fail'],
++      [p2.provId, 'mock-ok'],
++    ] as const) {
++      const mRes = await client.admin('POST', '/admin/v1/models', {
++        provider_id: provId,
++        group_id: grp.id,
++        upstream_model_id: upModel,
++        display_name: upModel,
++        cost_class: 'free',
++        capabilities: { text_chat: true, streaming: true, params: {} },
++      });
++      assert(mRes.status === 201, `Create model ${upModel} failed: ${mRes.status}`);
++      tracker.modelIds.add(String((mRes.json?.data as Record<string, unknown>).id));
++    }
++
++    const kRes = await client.admin('POST', '/admin/v1/keys', { label: newProbeId('mock-gw') });
++    assert(kRes.status === 201, 'Create mock gateway key failed');
++    const gwKey = kRes.json?.data as { id: string; key: string };
++    tracker.keyIds.add(gwKey.id);
++
++    // 2 gateway calls trigger P1 circuit opening (threshold=2) while succeeding via P2 fallback
++    for (let i = 0; i < 2; i += 1) {
++      const chatRes = await client.gateway('POST', '/v1/chat/completions', gwKey.key, {
++        model: grp.public_id,
++        messages: [{ role: 'user', content: `fallback-${i}` }],
++        stream: false,
++      });
++      assert(chatRes.status === 200, `Fallback chat call ${i} failed: ${chatRes.status}`);
++    }
++
++    const p1After = await client.admin('GET', `/admin/v1/providers/${p1.provId}`);
++    const p1Data = p1After.json?.data as Record<string, unknown>;
++    assert(
++      p1Data.health_status === 'cooldown' &&
++        Number(p1Data.consecutive_failures) >= 2 &&
++        p1Data.circuit_open_until !== null &&
++        p1Data.last_failure_at !== null,
++      'P1 circuit breaker did not open as expected',
++    );
++    mockPassed.push('circuit_breaker_and_fallback');
++
++    // Reset P1 circuit cleanly & test SSE against healthy mock
++    const p1Reset = await client.admin('POST', `/admin/v1/providers/${p1.provId}/reset-health`);
++    assert(p1Reset.status === 200, 'Reset P1 circuit failed');
++    await client.admin('PATCH', `/admin/v1/providers/${p1.provId}`, { enabled: false });
++
++    const sseRes = await client.gateway('POST', '/v1/chat/completions', gwKey.key, {
++      model: grp.public_id,
++      messages: [{ role: 'user', content: 'stream test' }],
++      stream: true,
++    });
++    assert(sseRes.status === 200, `Mock SSE failed: ${sseRes.status}`);
++    assert(sseRes.text.includes('data: [DONE]'), 'Mock SSE response missing [DONE]');
++    mockPassed.push('mock_sse_stream');
++
++    // Part 2: Optional Disposable Free-Tier Provider API Keys
++    if (options.disposableKeys) {
++      const defaults: Record<
++        DisposableProviderName,
++        { baseUrl: string; adapterType: 'openai_compatible' | 'gemini'; authType: 'bearer' | 'x_goog_api_key'; modelId: string }
++      > = {
++        openrouter: {
++          baseUrl: 'https://openrouter.ai/api/v1',
++          adapterType: 'openai_compatible',
++          authType: 'bearer',
++          modelId: 'meta-llama/llama-3.3-70b-instruct:free',
++        },
++        groq: {
++          baseUrl: 'https://api.groq.com/openai/v1',
++          adapterType: 'openai_compatible',
++          authType: 'bearer',
++          modelId: 'llama-3.1-8b-instant',
++        },
++        gemini: {
++          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
++          adapterType: 'gemini',
++          authType: 'x_goog_api_key',
++          modelId: 'gemini-2.0-flash',
++        },
++        cerebras: {
++          baseUrl: 'https://api.cerebras.ai/v1',
++          adapterType: 'openai_compatible',
++          authType: 'bearer',
++          modelId: 'llama3.1-8b',
++        },
++      };
++
++      for (const name of ['openrouter', 'groq', 'gemini', 'cerebras'] as const) {
++        const cfg = options.disposableKeys[name];
++        if (!cfg || !cfg.apiKey) continue;
++        const spec = defaults[name];
++        const created = await createProvWithCred({
++          name: newProbeId(`Disp-${name}`),
++          baseUrl: cfg.baseUrl ?? spec.baseUrl,
++          adapterType: spec.adapterType,
++          authType: spec.authType,
++          secret: cfg.apiKey,
++          priority: 1,
++        });
++        const t = await client.admin('POST', `/admin/v1/credentials/${created.credId}/test`);
++        assert(t.status === 200 && (t.json?.data as Record<string, unknown>).ok === true, `Disposable ${name} test failed`);
++
++        const dispGrp = await client.admin('POST', '/admin/v1/groups', {
++          public_id: newProbeId(`disp-${name}`),
++          display_name: `Disposable ${name}`,
++          required_capabilities: { text_chat: true, streaming: false },
++        });
++        assert(dispGrp.status === 201, `Disposable group ${name} failed`);
++        const dGrpData = dispGrp.json?.data as { id: string; public_id: string };
++        tracker.groupIds.add(dGrpData.id);
++
++        const dispModel = await client.admin('POST', '/admin/v1/models', {
++          provider_id: created.provId,
++          group_id: dGrpData.id,
++          upstream_model_id: cfg.modelId ?? spec.modelId,
++          display_name: `Disp ${name}`,
++          cost_class: 'free',
++          capabilities: { text_chat: true, streaming: true, params: {} },
++        });
++        assert(dispModel.status === 201, `Disposable model ${name} failed`);
++        tracker.modelIds.add(String((dispModel.json?.data as Record<string, unknown>).id));
++
++        const dispChat = await client.gateway('POST', '/v1/chat/completions', gwKey.key, {
++          model: dGrpData.public_id,
++          messages: [{ role: 'user', content: 'Say OK' }],
++          max_tokens: 10,
++          stream: false,
++        });
++        assert(dispChat.status === 200, `Disposable ${name} chat failed: ${dispChat.status}`);
++        disposableProviders[name] = 'PASS';
++      }
++    }
++
++    return { mockPassed, waf403ObservedBehavior, disposableProviders };
++  } finally {
++    await tracker.cleanupAll();
++  }
++}
+diff --git a/backend/scripts/phase1b-staging/job-e-d1-budget.ts b/backend/scripts/phase1b-staging/job-e-d1-budget.ts
+new file mode 100644
+index 0000000..91a438c
+--- /dev/null
++++ b/backend/scripts/phase1b-staging/job-e-d1-budget.ts
+@@ -0,0 +1,328 @@
++import {
++  assert,
++  CleanupTracker,
++  newProbeId,
++  PacedAdminClient,
++  sleep,
++  sqlLit,
++  verifyLiveStagingPreflightGate,
++  type D1Executor,
++} from './common.js';
++
++export interface JobED1BudgetOptions {
++  mockBaseUrl: string;
++  allowInsecureLocalMockForUnitTest?: boolean;
++}
++
++export interface JobEResult {
++  passed: string[];
++}
++
++export async function runJobED1BudgetTests(
++  client: PacedAdminClient,
++  d1: D1Executor,
++  options: JobED1BudgetOptions,
++): Promise<JobEResult> {
++  const tracker = new CleanupTracker(client, d1);
++  tracker.markStart();
++  const passed: string[] = [];
++
++  const mockOrigin = new URL(options.mockBaseUrl);
++  if (!options.allowInsecureLocalMockForUnitTest) {
++    assert(mockOrigin.protocol === 'https:', 'Mock base URL must use HTTPS in staging');
++    assert(
++      mockOrigin.port === '' || mockOrigin.port === '443',
++      `Mock base URL must use HTTPS port 443, got "${mockOrigin.port}"`,
++    );
++  }
++  const mockRoot = options.mockBaseUrl.replace(/\/+$/, '');
++  const todayUtc = new Date().toISOString().slice(0, 10);
++  const syntheticDate = '1999-12-10';
++
++  try {
++    await verifyLiveStagingPreflightGate(client, d1);
++
++    const [settingsRes, routingRes] = await Promise.all([
++      client.admin('GET', '/admin/v1/settings'),
++      client.admin('GET', '/admin/v1/routing'),
++    ]);
++    assert(settingsRes.status === 200, `GET /settings failed: ${settingsRes.status}`);
++    assert(routingRes.status === 200, `GET /routing failed: ${routingRes.status}`);
++    const origSettings = (settingsRes.json?.data ?? {}) as Record<string, unknown>;
++    tracker.trackSettingsSnapshot(origSettings);
++    tracker.trackRoutingSnapshot(routingRes.json?.data as never);
++    await tracker.snapshotTodayBudget(todayUtc);
++    tracker.trackSyntheticBudgetDate(syntheticDate);
++
++    // Pre-check quota safety: never proceed if staging already has excessive same-day usage
++    const todayRows = await d1.query<{ observed_writes: number }>(
++      `SELECT observed_writes FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(todayUtc)};`,
++    );
++    const existingObserved = Number(todayRows[0]?.observed_writes ?? 0);
++    assert(
++      existingObserved < 50_000,
++      `Aborting fail-closed: existing staging D1 observed_writes (${existingObserved}) >= 50000`,
++    );
++
++    const origPlanD1 = (origSettings['plan.d1'] as Record<string, unknown> | undefined) ?? {};
++    const origAllowlist = Array.isArray(origSettings['security.provider_host_allowlist'])
++      ? (origSettings['security.provider_host_allowlist'] as string[])
++      : [];
++
++    // Temporarily enable write guard with synthetic low cap (200) to avoid ever touching 100k account quota
++    const patchSettings = await client.admin('PATCH', '/admin/v1/settings', {
++      updates: {
++        'security.d1_write_guard_enabled': true,
++        'plan.d1': { ...origPlanD1, rows_written_per_day: 200 },
++        ...(origAllowlist.length > 0
++          ? {
++              'security.provider_host_allowlist': Array.from(
++                new Set([...origAllowlist, mockOrigin.hostname.toLowerCase()]),
++              ),
++            }
++          : {}),
++      },
++    });
++    assert(patchSettings.status === 200, `Enable synthetic budget guard failed: ${patchSettings.status}`);
++
++    // Ensure routing allows fallback cleanly without opening circuit on single 503 probe
++    await client.admin('PATCH', '/admin/v1/routing', {
++      free_only: false,
++      circuit_failure_threshold: 5,
++      max_total_attempts: 3,
++      selection_strategy: 'priority',
++    });
++
++    const createProvWithCred = async (name: string, baseUrl: string, priority: number) => {
++      const p = await client.admin('POST', '/admin/v1/providers', {
++        name,
++        base_url: baseUrl,
++        adapter_type: 'openai_compatible',
++        auth_type: 'bearer',
++        priority,
++        timeout_ms: 15_000,
++      });
++      assert(p.status === 201, `Provider ${name} failed`);
++      const provId = String((p.json?.data as Record<string, unknown>).id);
++      tracker.providerIds.add(provId);
++
++      const c = await client.admin('POST', `/admin/v1/providers/${provId}/credentials`, {
++        label: `${name}-c`,
++        secret: `sk-budget-${name}-00000000`,
++      });
++      assert(c.status === 201, `Cred ${name} failed`);
++      const credId = String((c.json?.data as Record<string, unknown>).id);
++      tracker.credentialIds.add(credId);
++      return { provId, credId };
++    };
++
++    const p2 = await createProvWithCred(newProbeId('BudOk'), `${mockRoot}/s/ok`, 2);
++    const grpRes = await client.admin('POST', '/admin/v1/groups', {
++      public_id: newProbeId('p1b-budget'),
++      display_name: 'Phase 1B Budget Group',
++      required_capabilities: { text_chat: true, streaming: true },
++    });
++    assert(grpRes.status === 201, 'Create budget group failed');
++    const grp = grpRes.json?.data as { id: string; public_id: string };
++    tracker.groupIds.add(grp.id);
++
++    const m2Res = await client.admin('POST', '/admin/v1/models', {
++      provider_id: p2.provId,
++      group_id: grp.id,
++      upstream_model_id: 'mock-ok',
++      display_name: 'Budget OK',
++      cost_class: 'free',
++      capabilities: { text_chat: true, streaming: true, params: {} },
++    });
++    assert(m2Res.status === 201, 'Create budget model m2 failed');
++    tracker.modelIds.add(String((m2Res.json?.data as Record<string, unknown>).id));
++
++    const kRes = await client.admin('POST', '/admin/v1/keys', { label: newProbeId('bud-gw') });
++    assert(kRes.status === 201, 'Create budget gateway key failed');
++    const gwKey = kRes.json?.data as { id: string; key: string };
++    tracker.keyIds.add(gwKey.id);
++
++    // E1: Reservation & Reconciliation (single attempt)
++    const r1 = await client.gateway('POST', '/v1/chat/completions', gwKey.key, {
++      model: grp.public_id,
++      messages: [{ role: 'user', content: 'e1-single' }],
++      stream: false,
++    });
++    assert(r1.status === 200, `E1 single chat failed: ${r1.status}`);
++    const req1Id = r1.headers.get('x-request-id') ?? '';
++    assert(req1Id.length > 0, 'Missing x-request-id on E1');
++    tracker.requestIds.add(req1Id);
++
++    const rsv1 = await d1.query<{ status: string }>(
++      `SELECT status FROM d1_write_reservations WHERE request_id = ${sqlLit(req1Id)};`,
++    );
++    assert(rsv1[0]?.status === 'reconciled', `E1 reservation expected reconciled, got ${rsv1[0]?.status}`);
++
++    const bud1 = await d1.query<{ reserved_writes: number; observed_writes: number }>(
++      `SELECT reserved_writes, observed_writes FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(todayUtc)};`,
++    );
++    assert(Number(bud1[0]?.reserved_writes ?? -1) === 0, 'E1 reserved_writes did not release to 0');
++    assert(Number(bud1[0]?.observed_writes ?? 0) > existingObserved, 'E1 observed_writes did not increase');
++    passed.push('reservation_and_reconciliation');
++
++    // E2: Multi-attempt accounting (P1 503 -> P2 200)
++    const p1 = await createProvWithCred(newProbeId('Bud503'), `${mockRoot}/s/503`, 1);
++    const m1Res = await client.admin('POST', '/admin/v1/models', {
++      provider_id: p1.provId,
++      group_id: grp.id,
++      upstream_model_id: 'mock-fail',
++      display_name: 'Budget 503',
++      cost_class: 'free',
++      capabilities: { text_chat: true, streaming: true, params: {} },
++    });
++    assert(m1Res.status === 201, 'Create budget model m1 failed');
++    tracker.modelIds.add(String((m1Res.json?.data as Record<string, unknown>).id));
++
++    const obsBeforeMulti = Number(bud1[0]?.observed_writes ?? 0);
++    const r2 = await client.gateway('POST', '/v1/chat/completions', gwKey.key, {
++      model: grp.public_id,
++      messages: [{ role: 'user', content: 'e2-multi' }],
++      stream: false,
++    });
++    assert(r2.status === 200, `E2 multi-attempt chat failed: ${r2.status}`);
++    const req2Id = r2.headers.get('x-request-id') ?? '';
++    tracker.requestIds.add(req2Id);
++
++    const gwRow2 = await d1.query<{ attempts: number }>(
++      `SELECT attempts FROM gateway_requests WHERE id = ${sqlLit(req2Id)};`,
++    );
++    assert(Number(gwRow2[0]?.attempts ?? 0) === 2, `E2 expected attempts=2, got ${gwRow2[0]?.attempts}`);
++    const bud2 = await d1.query<{ reserved_writes: number; observed_writes: number }>(
++      `SELECT reserved_writes, observed_writes FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(todayUtc)};`,
++    );
++    assert(Number(bud2[0]?.reserved_writes ?? -1) === 0, 'E2 reserved_writes not released');
++    assert(Number(bud2[0]?.observed_writes ?? 0) > obsBeforeMulti, 'E2 multi-attempt writes not recorded');
++    passed.push('multi_attempt_accounting');
++
++    // E3 & E4: Streaming upgrade + Heartbeat & Expired Reservation Recovery (using isolated 1999-12-10 budget rows + live SSE reconcile)
++    await client.admin('PATCH', `/admin/v1/providers/${p1.provId}`, { enabled: false });
++    const p2UpdateSse = await client.admin('PATCH', `/admin/v1/providers/${p2.provId}`, {
++      base_url: `${mockRoot}/s/sse`,
++    });
++    assert(p2UpdateSse.status === 200, 'Switch p2 to /s/sse failed');
++
++    const rSse = await client.gateway('POST', '/v1/chat/completions', gwKey.key, {
++      model: grp.public_id,
++      messages: [{ role: 'user', content: 'e3-sse' }],
++      stream: true,
++    });
++    assert(rSse.status === 200 && rSse.text.includes('data: [DONE]'), 'E3 live SSE request failed');
++    const reqSseId = rSse.headers.get('x-request-id') ?? '';
++    tracker.requestIds.add(reqSseId);
++    // Wait briefly for Cloudflare ctx.waitUntil() async SSE stream finalization/reconciliation
++    let rsvSse: Array<{ is_streaming: number; status: string }> = [];
++    for (let attempt = 0; attempt < 8; attempt += 1) {
++      rsvSse = await d1.query<{ is_streaming: number; status: string }>(
++        `SELECT is_streaming, status FROM d1_write_reservations WHERE request_id = ${sqlLit(reqSseId)};`,
++      );
++      if (Number(rsvSse[0]?.is_streaming ?? 0) === 1 && rsvSse[0]?.status === 'reconciled') {
++        break;
++      }
++      await sleep(250);
++    }
++    assert(
++      Number(rsvSse[0]?.is_streaming ?? 0) === 1 && rsvSse[0]?.status === 'reconciled',
++      `E3 live SSE did not upgrade & reconcile reservation (got ${JSON.stringify(rsvSse[0] ?? null)})`,
++    );
++
++    // Verify atomic lease heartbeat SQL increment & expired-vs-active recovery on synthetic date 1999-12-10
++    const nowTs = Date.now();
++    const hbRsvId = newProbeId('rsvhb');
++    const expRsvId = newProbeId('rsvexp');
++    const actRsvId = newProbeId('rsvact');
++    tracker.reservationIds.add(hbRsvId);
++    tracker.reservationIds.add(expRsvId);
++    tracker.reservationIds.add(actRsvId);
++
++    await d1.execute(`
++      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
++      VALUES (${sqlLit(syntheticDate)}, 102, 0, 0, 0, ${nowTs});
++      INSERT INTO d1_write_reservations (id, request_id, utc_date, status, reserved_writes, heartbeats_writes, stage_alert_claimed, is_streaming, expires_at, created_at, updated_at)
++      VALUES
++      (${sqlLit(hbRsvId)}, 'req_hb_syn', ${sqlLit(syntheticDate)}, 'active', 34, 0, 0, 1, ${nowTs + 30_000}, ${nowTs}, ${nowTs}),
++      (${sqlLit(expRsvId)}, 'req_exp_syn', ${sqlLit(syntheticDate)}, 'active', 34, 0, 0, 0, ${nowTs - 60_000}, ${nowTs - 120_000}, ${nowTs - 120_000}),
++      (${sqlLit(actRsvId)}, 'req_act_syn', ${sqlLit(syntheticDate)}, 'active', 34, 0, 0, 1, ${nowTs + 300_000}, ${nowTs}, ${nowTs});
++    `);
++
++    const hbOut = await d1.query<{ heartbeats_writes: number; expires_at: number }>(`
++      UPDATE d1_write_reservations
++      SET expires_at = CASE WHEN expires_at < ${nowTs + 90_000} THEN ${nowTs + 90_000} ELSE expires_at END,
++          heartbeats_writes = heartbeats_writes + 2,
++          updated_at = ${nowTs + 1000}
++      WHERE id = ${sqlLit(hbRsvId)} AND status = 'active'
++      RETURNING heartbeats_writes, expires_at;
++    `);
++    assert(Number(hbOut[0]?.heartbeats_writes ?? 0) === 2 && Number(hbOut[0]?.expires_at ?? 0) === nowTs + 90_000, 'Heartbeat SQL lease extension mismatch');
++    passed.push('heartbeat_lease_extension');
++
++    // Recover ONLY expired lease (expires_at <= nowTs); active leases untouched
++    await d1.execute(`
++      UPDATE d1_write_budget_daily
++      SET reserved_writes = MAX(0, reserved_writes - 34),
++          observed_writes = observed_writes + 14,
++          estimated_writes = estimated_writes + 14,
++          updated_at = ${nowTs}
++      WHERE utc_date = ${sqlLit(syntheticDate)}
++        AND EXISTS (SELECT 1 FROM d1_write_reservations WHERE id = ${sqlLit(expRsvId)} AND status = 'active' AND expires_at <= ${nowTs});
++      UPDATE d1_write_reservations
++      SET status = 'recovered', closed_at = ${nowTs}, updated_at = ${nowTs}
++      WHERE id = ${sqlLit(expRsvId)} AND status = 'active' AND expires_at <= ${nowTs};
++    `);
++    const postRecRows = await d1.query<{ id: string; status: string }>(
++      `SELECT id, status FROM d1_write_reservations WHERE id IN (${sqlLit(expRsvId)}, ${sqlLit(actRsvId)});`,
++    );
++    const statusMap = new Map(postRecRows.map((r) => [r.id, r.status]));
++    assert(statusMap.get(expRsvId) === 'recovered', 'Expired reservation did not recover');
++    assert(statusMap.get(actRsvId) === 'active', 'Active lease was improperly altered by recovery');
++    passed.push('expired_reservation_recovery');
++
++    // E5: Synthetic 99.5% Hard Stop (plan cap = 200 -> threshold = 199) -> 503 + ZERO writes
++    await d1.execute(`
++      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
++      VALUES (${sqlLit(todayUtc)}, 0, 199, 199, 95, ${nowTs})
++      ON CONFLICT(utc_date) DO UPDATE SET observed_writes = 199, estimated_writes = 199, reserved_writes = 0, updated_at = ${nowTs};
++    `);
++
++    const countTable = async (sql: string) => {
++      const r = await d1.query<{ cnt: number }>(sql);
++      return Number(r[0]?.cnt ?? 0);
++    };
++    const beforeGwCnt = await countTable(`SELECT COUNT(*) AS cnt FROM gateway_requests WHERE client_id = ${sqlLit(gwKey.id)};`);
++    const beforeUeCnt = await countTable(`SELECT COUNT(*) AS cnt FROM usage_events WHERE client_id = ${sqlLit(gwKey.id)};`);
++    const beforeRsvCnt = await countTable(`SELECT COUNT(*) AS cnt FROM d1_write_reservations WHERE utc_date = ${sqlLit(todayUtc)};`);
++
++    const hardStopRes = await client.gateway('POST', '/v1/chat/completions', gwKey.key, {
++      model: grp.public_id,
++      messages: [{ role: 'user', content: 'e5-hard-stop' }],
++      stream: false,
++    });
++    assert(hardStopRes.status === 503, `Expected 503 at 99.5% hard stop, got ${hardStopRes.status}`);
++    assert((hardStopRes.json?.error as Record<string, unknown>)?.code === 'service_unavailable', 'Expected service_unavailable error code');
++    assert(Number(hardStopRes.headers.get('retry-after') ?? 0) > 0, 'Missing Retry-After header on 503 hard stop');
++
++    const afterGwCnt = await countTable(`SELECT COUNT(*) AS cnt FROM gateway_requests WHERE client_id = ${sqlLit(gwKey.id)};`);
++    const afterUeCnt = await countTable(`SELECT COUNT(*) AS cnt FROM usage_events WHERE client_id = ${sqlLit(gwKey.id)};`);
++    const afterRsvCnt = await countTable(`SELECT COUNT(*) AS cnt FROM d1_write_reservations WHERE utc_date = ${sqlLit(todayUtc)};`);
++    const budAfterStop = await d1.query<{ observed_writes: number; reserved_writes: number }>(
++      `SELECT observed_writes, reserved_writes FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(todayUtc)};`,
++    );
++
++    assert(afterGwCnt === beforeGwCnt, 'Zero-write failed: gateway_requests changed after hard stop');
++    assert(afterUeCnt === beforeUeCnt, 'Zero-write failed: usage_events changed after hard stop');
++    assert(afterRsvCnt === beforeRsvCnt, 'Zero-write failed: d1_write_reservations changed after hard stop');
++    assert(
++      Number(budAfterStop[0]?.observed_writes) === 199 && Number(budAfterStop[0]?.reserved_writes) === 0,
++      'Zero-write failed: d1_write_budget_daily changed after hard stop',
++    );
++    passed.push('synthetic_hard_stop_503_zero_writes');
++
++    return { passed };
++  } finally {
++    await tracker.cleanupAll();
++  }
++}
+diff --git a/backend/tests/phase1b-staging-harness.test.ts b/backend/tests/phase1b-staging-harness.test.ts
+new file mode 100644
+index 0000000..dda230b
+--- /dev/null
++++ b/backend/tests/phase1b-staging-harness.test.ts
+@@ -0,0 +1,487 @@
++import { afterEach, beforeEach, describe, expect, it } from 'vitest';
++import { createApp } from '../src/index';
++import { InMemoryIpLimiter } from '../src/services/rate-limit.service';
++import {
++  assertSafeId,
++  assertSafeUtcDate,
++  CleanupTracker,
++  deleteRowsByExactIds,
++  EXPECTED_STAGING_D1_NAME,
++  EXPECTED_STAGING_D1_UUID,
++  PacedAdminClient,
++  redactSecrets,
++  verifyLiveStagingPreflightGate,
++  type D1Executor,
++  type HttpTransport,
++} from '../scripts/phase1b-staging/common';
++import { runJobCAdminTests } from '../scripts/phase1b-staging/job-c-admin';
++import { runJobDProviderTests } from '../scripts/phase1b-staging/job-d-provider';
++import { runJobED1BudgetTests } from '../scripts/phase1b-staging/job-e-d1-budget';
++import { MockFetchController, jsonResponse, sseResponse } from './helpers/mock-fetch';
++import { createTestEnv, TEST_ADMIN_TOKEN, type TestEnvBundle } from './helpers/test-env';
++
++function createAppTransport(
++  app: ReturnType<typeof createApp>,
++  bundle: TestEnvBundle,
++): HttpTransport {
++  return {
++    async request(url: string, init: RequestInit) {
++      const parsed = new URL(url);
++      const pathAndQuery = `${parsed.pathname}${parsed.search}`;
++      const waitPromises: Promise<unknown>[] = [];
++      const reqCtx: ExecutionContext = {
++        waitUntil(promise: Promise<unknown>) {
++          waitPromises.push(promise);
++        },
++        passThroughOnException() {},
++        props: {},
++      } as ExecutionContext;
++      const headers = new Headers(init.headers);
++      if (!headers.has('cf-connecting-ip')) {
++        headers.set('cf-connecting-ip', '198.51.100.42');
++      }
++      const res = await app.request(pathAndQuery, { ...init, headers }, bundle.env, reqCtx);
++      const text = await res.text();
++      await Promise.allSettled(waitPromises);
++      let json: Record<string, unknown> | null = null;
++      try {
++        json = JSON.parse(text) as Record<string, unknown>;
++      } catch {
++        json = null;
++      }
++      return { status: res.status, headers: res.headers, text, json };
++    },
++  };
++}
++
++function createSqliteD1Executor(
++  bundle: TestEnvBundle,
++  identity = { name: EXPECTED_STAGING_D1_NAME, uuid: EXPECTED_STAGING_D1_UUID },
++): D1Executor {
++  return {
++    async query<T extends Record<string, unknown>>(sql: string): Promise<T[]> {
++      const rows = bundle.db.db.prepare(sql).all();
++      return rows as unknown as T[];
++    },
++    async execute(sql: string): Promise<void> {
++      bundle.db.db.exec(sql);
++    },
++    async verifyDatabaseIdentity(expectedName: string, expectedUuid: string): Promise<void> {
++      if (identity.name !== expectedName || identity.uuid !== expectedUuid) {
++        throw new Error('Cloudflare D1 database identity mismatch; aborting fail-closed.');
++      }
++    },
++  };
++}
++
++function installStagingMockResponses(mockFetch: MockFetchController): void {
++  mockFetch.setDefault((input, init) => {
++    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
++
++    if (url.includes('nonexistent-p1b-probe.invalid')) {
++      return Promise.reject(new TypeError('DNS resolution failed for .invalid host'));
++    }
++    if (url.includes('/s/401')) {
++      return jsonResponse({ error: { message: 'Invalid API key' } }, 401);
++    }
++    if (url.includes('/s/403-json')) {
++      return jsonResponse({ error: { message: 'Account permission denied' } }, 403);
++    }
++    if (url.includes('/s/403-waf')) {
++      return new Response('<html><title>Attention Required! | Cloudflare</title></html>', {
++        status: 403,
++        headers: { 'content-type': 'text/html; charset=utf-8' },
++      });
++    }
++    if (url.includes('/s/429')) {
++      return jsonResponse(
++        { error: { message: 'Rate limit exceeded' } },
++        429,
++        { 'retry-after': '45' },
++      );
++    }
++    if (url.includes('/s/503')) {
++      return jsonResponse({ error: { message: 'Upstream temporarily unavailable' } }, 503);
++    }
++    if (url.includes('/s/timeout')) {
++      return new Promise<Response>((_resolve, reject) => {
++        if (init?.signal?.aborted) {
++          reject(new DOMException('The operation was aborted', 'AbortError'));
++          return;
++        }
++        init?.signal?.addEventListener('abort', () => {
++          reject(new DOMException('The operation was aborted', 'AbortError'));
++        });
++      });
++    }
++    if (url.includes('/s/sse') || (url.includes('/s/ok') && typeof init?.body === 'string' && init.body.includes('"stream":true'))) {
++      return sseResponse([
++        'data: {"id":"chatcmpl-p1b","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"}}]}\n\n',
++        'data: {"id":"chatcmpl-p1b","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}\n\n',
++        'data: [DONE]\n\n',
++      ]);
++    }
++    if (url.includes('/s/ok')) {
++      return jsonResponse({
++        id: 'chatcmpl-p1b-ok',
++        object: 'chat.completion',
++        choices: [
++          { index: 0, message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' },
++        ],
++        usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
++      });
++    }
++    throw new Error(`Unexpected upstream fetch URL in staging harness test: ${url}`);
++  });
++}
++
++function tableCount(bundle: TestEnvBundle, table: string): number {
++  const row = bundle.db.db.prepare(`SELECT COUNT(*) AS cnt FROM ${table};`).get() as { cnt: number };
++  return Number(row.cnt);
++}
++
++describe('Phase 1B Staging Verification Harness — Safety & Runner Regression Suite', () => {
++  const mockFetch = new MockFetchController();
++
++  beforeEach(() => {
++    mockFetch.install();
++    mockFetch.reset();
++  });
++
++  afterEach(() => {
++    mockFetch.restore();
++  });
++
++  it('redacts rn_, rna_, provider keys, Bearer headers, and custom secrets', () => {
++    const raw =
++      'Bearer rna_secret_token_9999 failed key=rn_gateway_12345678 prov=sk-live-secret-12345 gsk_groq_1234567890 AIzaSyAbCdEfGhIjKlMnOpQr custom=my-super-cf-token';
++    const masked = redactSecrets(raw, ['my-super-cf-token']);
++    expect(masked).not.toContain('rna_secret_token_9999');
++    expect(masked).not.toContain('rn_gateway_12345678');
++    expect(masked).not.toContain('sk-live-secret-12345');
++    expect(masked).not.toContain('gsk_groq_1234567890');
++    expect(masked).not.toContain('AIzaSyAbCdEfGhIjKlMnOpQr');
++    expect(masked).not.toContain('my-super-cf-token');
++  });
++
++  it('enforces safe SQL identifiers, dates, and ID-scoped table deletion guards', async () => {
++    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const d1 = createSqliteD1Executor(bundle);
++
++    expect(() => assertSafeId('prv_abc-123.test')).not.toThrow();
++    expect(() => assertSafeId('abc; DROP TABLE providers;')).toThrow();
++    expect(() => assertSafeId('row_*')).toThrow();
++    expect(() => assertSafeUtcDate('1999-12-10')).not.toThrow();
++    expect(() => assertSafeUtcDate('1999-12-10 OR 1=1')).toThrow();
++
++    await expect(deleteRowsByExactIds(d1, 'settings', 'key', ['plan.d1'])).rejects.toThrow(
++      /non-allowlisted table/i,
++    );
++
++    bundle.db.db.exec(`
++      INSERT INTO gateway_clients (id, label, key_prefix, key_last4, key_hash, enabled, created_at)
++      VALUES
++        ('keep_id_1', 'Keep', 'rn_keep', 'eep1', 'hash_keep_1', 1, 1000),
++        ('drop_id_1', 'Drop', 'rn_drop', 'rop1', 'hash_drop_1', 1, 1000);
++    `);
++
++    const deleted = await deleteRowsByExactIds(d1, 'gateway_clients', 'id', ['drop_id_1']);
++    expect(deleted).toBe(1);
++    expect(tableCount(bundle, 'gateway_clients')).toBe(1);
++  });
++
++  it('enforces synthetic historical dates and fails loudly if cleanup fails while running remaining steps', async () => {
++    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const client = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: createAppTransport(app, bundle),
++      minIntervalMs: 0,
++    });
++
++    const executedStatements: string[] = [];
++    const failingD1: D1Executor = {
++      async query() {
++        return [];
++      },
++      async execute(sql: string) {
++        executedStatements.push(sql);
++        if (sql.includes('DELETE FROM providers')) {
++          throw new Error(`simulated D1 delete failure with secret rna_leak_test_12345678`);
++        }
++      },
++      async verifyDatabaseIdentity() {},
++    };
++
++    const tracker = new CleanupTracker(client, failingD1);
++    expect(() => tracker.trackSyntheticBudgetDate(new Date().toISOString().slice(0, 10))).toThrow(
++      /strictly historical/i,
++    );
++    expect(() => tracker.trackSyntheticBudgetDate('1999-12-10')).not.toThrow();
++
++    tracker.providerIds.add('prv_test_1');
++    tracker.keyIds.add('key_test_1');
++
++    await expect(tracker.cleanupAll()).rejects.toThrow(/delete_providers:.*rna_\[REDACTED\]/);
++    // Must still attempt subsequent cleanup steps even after delete_providers failed
++    expect(executedStatements.some((s) => s.includes('DELETE FROM gateway_clients'))).toBe(true);
++    expect(executedStatements.some((s) => s.includes('DELETE FROM d1_write_budget_daily'))).toBe(true);
++  });
++
++  it('fails preflight gate on non-staging environment or D1 identity mismatch', async () => {
++    const nonStagingBundle = await createTestEnv({ ENVIRONMENT: 'test' });
++    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const nonStagingClient = new PacedAdminClient({
++      baseUrl: 'https://relaynest-test.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: createAppTransport(app, nonStagingBundle),
++      minIntervalMs: 0,
++    });
++
++    await expect(
++      verifyLiveStagingPreflightGate(nonStagingClient, createSqliteD1Executor(nonStagingBundle)),
++    ).rejects.toThrow(/Expected staging environment/i);
++
++    const stagingBundle = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const stagingClient = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: createAppTransport(app, stagingBundle),
++      minIntervalMs: 0,
++    });
++    const wrongD1 = createSqliteD1Executor(stagingBundle, {
++      name: 'relaynest-db-production',
++      uuid: '00000000-0000-0000-0000-000000000000',
++    });
++
++    await expect(verifyLiveStagingPreflightGate(stagingClient, wrongD1)).rejects.toThrow(
++      /identity mismatch/i,
++    );
++  });
++
++  it('runs Job C end-to-end against staging Hono app and cleans up every tracked D1 row', async () => {
++    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const d1 = createSqliteD1Executor(bundle);
++    const client = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: createAppTransport(app, bundle),
++      minIntervalMs: 0,
++    });
++
++    // Seed an unrelated pre-existing row that must NEVER be touched by ID-scoped cleanup
++    bundle.db.db.exec(`
++      UPDATE settings SET value_json = '["preexisting.example.com"]' WHERE key = 'security.provider_host_allowlist';
++      INSERT INTO gateway_clients (id, label, key_prefix, key_last4, key_hash, enabled, created_at)
++      VALUES ('preexisting_client_1', 'Preexisting', 'rn_pre', 'pre1', 'pre_hash_1', 1, 1000);
++    `);
++
++    const result = await runJobCAdminTests(client, d1, { enableAnalyticsRefreshTest: false });
++    expect(result.analyticsRefreshExecuted).toBe(false);
++    expect(result.passed).toEqual([
++      'health_ok',
++      'usage_summary_since_all_group_bys',
++      'requests_pagination_and_filters',
++      'composite_cursor_pagination',
++      'key_update_and_revoked_guard',
++      'provider_reset_health_and_last_failure_at',
++      'generic_http_non_mutating_test',
++      'hosting_worker_subrequests_daily',
++    ]);
++
++    expect(tableCount(bundle, 'providers')).toBe(0);
++    expect(tableCount(bundle, 'credentials')).toBe(0);
++    expect(tableCount(bundle, 'gateway_requests')).toBe(0);
++    expect(tableCount(bundle, 'usage_events')).toBe(0);
++    expect(tableCount(bundle, 'usage_daily')).toBe(0);
++    expect(tableCount(bundle, 'hosting_metrics')).toBe(0);
++    expect(tableCount(bundle, 'gateway_clients')).toBe(1);
++
++    const allowRow = bundle.db.db
++      .prepare(`SELECT value_json FROM settings WHERE key = 'security.provider_host_allowlist';`)
++      .get() as { value_json: string };
++    expect(JSON.parse(allowRow.value_json)).toEqual(['preexisting.example.com']);
++  });
++
++  it('rejects insecure non-HTTPS/non-443 mock URLs and executes Job D mock matrix + exact settings restore', async () => {
++    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const d1 = createSqliteD1Executor(bundle);
++    const client = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: createAppTransport(app, bundle),
++      minIntervalMs: 0,
++    });
++
++    await expect(
++      runJobDProviderTests(client, d1, { mockBaseUrl: 'http://mock.relaynest.test' }),
++    ).rejects.toThrow(/must use HTTPS/i);
++
++    await expect(
++      runJobDProviderTests(client, d1, { mockBaseUrl: 'https://mock.relaynest.test:8443' }),
++    ).rejects.toThrow(/port 443/i);
++
++    bundle.db.db.exec(`
++      UPDATE settings SET value_json = '["existing.trusted.example"]' WHERE key = 'security.provider_host_allowlist';
++      UPDATE settings SET value_json = '500' WHERE key = 'admin.default_rate_limit_per_min';
++    `);
++    const routingBefore = bundle.db.db
++      .prepare(`SELECT circuit_failure_threshold, max_total_attempts FROM routing_policies LIMIT 1;`)
++      .get() as { circuit_failure_threshold: number; max_total_attempts: number };
++    installStagingMockResponses(mockFetch);
++
++    const res = await runJobDProviderTests(client, d1, {
++      mockBaseUrl: 'https://mock.relaynest.test',
++    });
++
++    expect(res.mockPassed).toEqual([
++      '401',
++      '403-json',
++      '403-waf',
++      '429',
++      '503',
++      'timeout',
++      'network-error',
++      'circuit_breaker_and_fallback',
++      'mock_sse_stream',
++    ]);
++    expect(res.disposableProviders).toEqual({
++      openrouter: 'SKIPPED',
++      groq: 'SKIPPED',
++      gemini: 'SKIPPED',
++      cerebras: 'SKIPPED',
++    });
++
++    expect(tableCount(bundle, 'providers')).toBe(0);
++    expect(tableCount(bundle, 'credentials')).toBe(0);
++    expect(tableCount(bundle, 'fallback_groups')).toBe(0);
++    expect(tableCount(bundle, 'models')).toBe(0);
++    expect(tableCount(bundle, 'gateway_clients')).toBe(0);
++    expect(tableCount(bundle, 'gateway_requests')).toBe(0);
++    expect(tableCount(bundle, 'usage_events')).toBe(0);
++    expect(tableCount(bundle, 'usage_daily')).toBe(0);
++
++    const allowRow = bundle.db.db
++      .prepare(`SELECT value_json FROM settings WHERE key = 'security.provider_host_allowlist';`)
++      .get() as { value_json: string };
++    expect(JSON.parse(allowRow.value_json)).toEqual(['existing.trusted.example']);
++
++    const routingRow = bundle.db.db
++      .prepare(`SELECT circuit_failure_threshold, max_total_attempts FROM routing_policies LIMIT 1;`)
++      .get() as { circuit_failure_threshold: number; max_total_attempts: number };
++    expect(routingRow).toEqual(routingBefore);
++  });
++
++  it('cleans up created resources and restores allowlist even when Job D aborts mid-run', async () => {
++    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const d1 = createSqliteD1Executor(bundle);
++    const client = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: createAppTransport(app, bundle),
++      minIntervalMs: 0,
++    });
++
++    bundle.db.db.exec(`
++      UPDATE settings SET value_json = '["safe-midfail.example"]' WHERE key = 'security.provider_host_allowlist';
++      UPDATE settings SET value_json = '500' WHERE key = 'admin.default_rate_limit_per_min';
++    `);
++
++    // Fail deliberately on /s/503 after /s/401../s/429 already created providers/credentials
++    mockFetch.setDefault((input) => {
++      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
++      if (url.includes('/s/401')) return jsonResponse({ error: { message: 'Invalid API key' } }, 401);
++      if (url.includes('/s/403-json')) return jsonResponse({ error: { message: 'Forbidden' } }, 403);
++      if (url.includes('/s/403-waf')) return new Response('<html>WAF</html>', { status: 403 });
++      if (url.includes('/s/429')) return jsonResponse({ error: { message: 'Rate limited' } }, 429, { 'retry-after': '45' });
++      // Unexpected 200 on /s/503 causes Job D assertion error (ok === false) mid-run
++      return jsonResponse({ data: [] }, 200);
++    });
++
++    await expect(
++      runJobDProviderTests(client, d1, { mockBaseUrl: 'https://mock.relaynest.test' }),
++    ).rejects.toThrow(/503 unexpected ok\/supported/i);
++
++    expect(tableCount(bundle, 'providers')).toBe(0);
++    expect(tableCount(bundle, 'credentials')).toBe(0);
++    const allowRow = bundle.db.db
++      .prepare(`SELECT value_json FROM settings WHERE key = 'security.provider_host_allowlist';`)
++      .get() as { value_json: string };
++    expect(JSON.parse(allowRow.value_json)).toEqual(['safe-midfail.example']);
++  });
++
++  it('aborts Job E if staging D1 observed_writes >= 50000 and verifies Job E budget checks + exact restore', async () => {
++    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const d1 = createSqliteD1Executor(bundle);
++    const client = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: createAppTransport(app, bundle),
++      minIntervalMs: 0,
++    });
++    const todayUtc = new Date().toISOString().slice(0, 10);
++
++    // Part A: High existing usage aborts fail-closed before changing settings
++    bundle.db.db.exec(`
++      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
++      VALUES ('${todayUtc}', 0, 50000, 50000, 75, 1000);
++    `);
++    await expect(
++      runJobED1BudgetTests(client, d1, { mockBaseUrl: 'https://mock.relaynest.test' }),
++    ).rejects.toThrow(/>= 50000/);
++
++    // Part B: Safe baseline today budget (observed_writes = 17) is preserved & restored exactly
++    bundle.db.db.exec(`
++      UPDATE settings SET value_json = '500' WHERE key = 'admin.default_rate_limit_per_min';
++      UPDATE d1_write_budget_daily
++      SET observed_writes = 17, estimated_writes = 17, highest_stage_alert = 0
++      WHERE utc_date = '${todayUtc}';
++    `);
++    installStagingMockResponses(mockFetch);
++
++    const res = await runJobED1BudgetTests(client, d1, {
++      mockBaseUrl: 'https://mock.relaynest.test',
++    });
++
++    expect(res.passed).toEqual([
++      'reservation_and_reconciliation',
++      'multi_attempt_accounting',
++      'heartbeat_lease_extension',
++      'expired_reservation_recovery',
++      'synthetic_hard_stop_503_zero_writes',
++    ]);
++
++    expect(tableCount(bundle, 'providers')).toBe(0);
++    expect(tableCount(bundle, 'credentials')).toBe(0);
++    expect(tableCount(bundle, 'fallback_groups')).toBe(0);
++    expect(tableCount(bundle, 'models')).toBe(0);
++    expect(tableCount(bundle, 'gateway_clients')).toBe(0);
++    expect(tableCount(bundle, 'gateway_requests')).toBe(0);
++    expect(tableCount(bundle, 'd1_write_reservations')).toBe(0);
++
++    const syntheticRow = bundle.db.db
++      .prepare(`SELECT utc_date FROM d1_write_budget_daily WHERE utc_date = '1999-12-10';`)
++      .get();
++    expect(syntheticRow).toBeUndefined();
++
++    const todayRestored = bundle.db.db
++      .prepare(`SELECT observed_writes, reserved_writes FROM d1_write_budget_daily WHERE utc_date = '${todayUtc}';`)
++      .get() as { observed_writes: number; reserved_writes: number };
++    expect(todayRestored).toEqual({ observed_writes: 17, reserved_writes: 0 });
++
++    const guardSetting = bundle.db.db
++      .prepare(`SELECT value_json FROM settings WHERE key = 'security.d1_write_guard_enabled';`)
++      .get() as { value_json: string };
++    expect(JSON.parse(guardSetting.value_json)).toBe(false);
++
++    const planD1Setting = bundle.db.db
++      .prepare(`SELECT value_json FROM settings WHERE key = 'plan.d1';`)
++      .get() as { value_json: string };
++    expect((JSON.parse(planD1Setting.value_json) as { rows_written_per_day: number }).rows_written_per_day).toBe(100000);
++  });
++});

@@ -9,22 +9,26 @@ Public, documentation-only repository for external AI & owner verification of Re
 
 ## Phase 1B Review Package (`2026-12-11`) — Priority Links
 
-1. **Phase 1B Dedicated Staging Workflow Design & Safety Review:**
-   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_WORKFLOW_DESIGN_REVIEW.md
-2. **Phase 1B Dedicated Workflow YAML Draft (`.github/workflows/phase1b-staging-verify.yml`):**
+1. **Phase 1B Staging Harness Implementation Report (`verify/phase-1b-staging-harness` @ `4f97acb3` / report `c79af3a9`, `61/61` local tests PASS):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md
+2. **Phase 1B Hardened Workflow YAML (`.github/workflows/phase1b-staging-verify.yml`, fail-closed + dual-checkout):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/phase1b-staging-verify.yml
-3. **Phase 1B Staging Preflight Audit & Test Plan (`NOT VERIFIED — INSUFFICIENT ACCESS` locally; test plan & blockers):**
+3. **Phase 1B Staging Harness Unified Patch (`05890f7f` -> `4f97acb3`: workflow, TS scripts C/D/E, 8 Vitest regression tests):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/phase1b_staging_harness_05890f7f.patch
+4. **Phase 1B Dedicated Staging Workflow Design & Safety Review (Previous Design Verdict):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_WORKFLOW_DESIGN_REVIEW.md
+5. **Phase 1B Staging Preflight Audit & Test Plan (`NOT VERIFIED — INSUFFICIENT ACCESS` locally; test plan & blockers):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_PREFLIGHT_AUDIT.md
-2. **Phase 1B Merge Verification Report (Merged `main` `05890f7f`, CI Run `48766112247` PASS):**
+6. **Phase 1B Merge Verification Report (Merged `main` `05890f7f`, CI Run `48766112247` PASS):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_MERGE_VERIFICATION_REPORT.md
-2. **Phase 1B CI Verification Report (Feature Branch `9ee97ae0`, CI Run `48764910233` PASS):**
+7. **Phase 1B CI Verification Report (Feature Branch `9ee97ae0`, CI Run `48764910233` PASS):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_CI_VERIFICATION_REPORT.md
-2. **Phase 1B Completion Report (Full Report + Exact `git diff` vs `857a37aa`):**
+8. **Phase 1B Completion Report (Full Report + Exact `git diff` vs `857a37aa`):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_COMPLETION_REPORT.md
-3. **Phase 1B Concise Summary (Root Causes, Fixes, Tests, Stage 0–4 Compatibility):**
+9. **Phase 1B Concise Summary (Root Causes, Fixes, Tests, Stage 0–4 Compatibility):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_SUMMARY.md
-4. **Phase 1B Standalone Unified Patch (`857a37aa` -> `fix/phase-1b-backend-correctness`):**
-   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/phase1b_857a37aa.patch
+10. **Phase 1B Standalone Unified Patch (`857a37aa` -> `fix/phase-1b-backend-correctness`):**
+    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/phase1b_857a37aa.patch
 
 ## Phase 0 Review Package (`2026-12-11`) — Priority Links
 
