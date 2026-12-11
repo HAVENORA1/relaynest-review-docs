@@ -4,12 +4,14 @@ Public, documentation-only repository for external AI & owner verification of Re
 
 - **Scope:** Documentation & audit reports only (**zero secrets, tokens, private source code, or binaries**).
 - **Source Repositories (Separate Dual-Repo Architecture):**
-  - Backend: `HAVENORA1/RelayNest` (`main` `857a37aa4b87e1cd3464d48f61ca617ebcfd3fca`)
+  - Backend: `HAVENORA1/RelayNest` (`main` `05890f7f34627d567445b689896aa5eb5e1e4243` — Phase 1B merged)
   - Mobile (Private): `HAVENORA1/Tikala` (`main` `8e9979af99308d2d123fa9ed6cb1a96627a9fc31`, Flutter source `3c0123808dd15e8a34b7328fc5ee1b2db7e05930`)
 
 ## Phase 1B Review Package (`2026-12-11`) — Priority Links
 
-1. **Phase 1B CI Verification Report (Commit `9ee97ae0`, CI Run `48764910233` PASS):**
+1. **Phase 1B Merge Verification Report (Merged `main` `05890f7f`, CI Run `48766112247` PASS):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_MERGE_VERIFICATION_REPORT.md
+2. **Phase 1B CI Verification Report (Feature Branch `9ee97ae0`, CI Run `48764910233` PASS):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_CI_VERIFICATION_REPORT.md
 2. **Phase 1B Completion Report (Full Report + Exact `git diff` vs `857a37aa`):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_COMPLETION_REPORT.md
