@@ -9,7 +9,11 @@ Public, documentation-only repository for external AI & owner verification of Re
 
 ## Phase 1B Review Package (`2026-12-11`) — Priority Links
 
-1. **Phase 1B Staging Preflight Audit & Test Plan (`NOT VERIFIED — INSUFFICIENT ACCESS` locally; test plan & blockers):**
+1. **Phase 1B Dedicated Staging Workflow Design & Safety Review:**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_WORKFLOW_DESIGN_REVIEW.md
+2. **Phase 1B Dedicated Workflow YAML Draft (`.github/workflows/phase1b-staging-verify.yml`):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/phase1b-staging-verify.yml
+3. **Phase 1B Staging Preflight Audit & Test Plan (`NOT VERIFIED — INSUFFICIENT ACCESS` locally; test plan & blockers):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_PREFLIGHT_AUDIT.md
 2. **Phase 1B Merge Verification Report (Merged `main` `05890f7f`, CI Run `48766112247` PASS):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_MERGE_VERIFICATION_REPORT.md
