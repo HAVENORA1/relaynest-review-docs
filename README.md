@@ -4,8 +4,30 @@ Public, documentation-only repository for external AI & owner verification of Re
 
 - **Scope:** Documentation & audit reports only (**zero secrets, tokens, private source code, or binaries**).
 - **Source Repositories (Separate Dual-Repo Architecture):**
-  - Backend: `HAVENORA1/RelayNest` (`main` `cb7f8b8370bd6db4b2476309314f5c4c9bfedca2` — single-file workflow update over immutable runtime `05890f7f34627d567445b689896aa5eb5e1e4243`; `verify/phase-1b-staging-harness` pushed @ `d0148e0ec8d651377a71850cb9976ef0a268520c`; **Job A Run `48826143591` PASS**; Draft PR `#1` `fix/phase-1b-jobs-b-g-remediation` @ `affaa5a59f06784a0899447b07902f3baf7523dd` reviewed `2026-12-13`)
-  - Mobile (Private): `HAVENORA1/Tikala` (`main` `8e9979af99308d2d123fa9ed6cb1a96627a9fc31`, Flutter source `3c0123808dd15e8a34b7328fc5ee1b2db7e05930`)
+  - Backend: `HAVENORA1/RelayNest` (`main` `cb7f8b8370bd6db4b2476309314f5c4c9bfedca2` untouched; `feat/account-architecture` @ `982a748653a9a72896321a54d9da5ae7d779003e` / code `5fe746e954a94a6481fd37c363a67c61796aeaf7` — **Linux CI Run `49082521003` PASS**; `verify/phase-1b-staging-harness` pushed @ `d0148e0ec8d651377a71850cb9976ef0a268520c`; Draft PR `#1` `fix/phase-1b-jobs-b-g-remediation`)
+  - Mobile (Private): `HAVENORA1/Tikala` (`main` `8e9979af99308d2d123fa9ed6cb1a96627a9fc31` untouched; `feat/account-architecture` @ `5bf74f43add5e4a7f3d0965e2409f6ff38542cb3` / code `019e423a36dd531baab78c276c26c1a43df3fd87` — **Mobile CI Run `49083864313` PASS**: analyzer `0` issues, `125` tests, `app-debug.apk` built)
+
+## Account Architecture & Stages 5–7 Final Implementation (`2026-12-13`, Feature Branches COMPLETE) — Priority Links
+
+1. **Final Execution Status Report (`HAVENORA1/RelayNest` `982a748` + `HAVENORA1/Tikala` `5bf74f4`, Gates 0–6 & Stage 7 PASS, Pre-Merge/Pre-Deploy):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/final-implementation/RELAYNEST_FINAL_EXECUTION_STATUS.md
+2. **Final Remaining Work Status (Stage 7A Backend SSRF/Backup v2 + Stage 7B Android Phase 1B Sync & Stages 5–7 + `TrackedD1Database` & Unmerged Harness Clarification):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/final-implementation/RELAYNEST_FINAL_REMAINING_WORK_STATUS.md
+3. **Android Release Readiness Report (CI Run `49083864313`, `app-debug.apk` `167,445,818` bytes / SHA-256 `62368fc...`, Hardening & Release Signing Blockers):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/final-implementation/RELAYNEST_ANDROID_RELEASE_READINESS.md
+4. **Account Architecture Backend Completion Report (Stages 0–5 Commits, Gate 5 CI Run `49080273124`):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/final-implementation/ACCOUNT_ARCHITECTURE_COMPLETION_REPORT.md
+5. **Account Architecture Implementation Baseline (Stage 0 Decisions & Reconciled Spec Gaps):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/final-implementation/ACCOUNT_ARCHITECTURE_IMPLEMENTATION_BASELINE.md
+6. **Account API Contract (`ACCOUNT_API_CONTRACT.md`):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/final-implementation/ACCOUNT_API_CONTRACT.md
+7. **Account Migration, Concurrency Recovery & D1 Budget Guide (`0005_accounts.sql`, Leases, Guarded Delete, Metric A/B/C):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/final-implementation/ACCOUNT_MIGRATION_AND_RECOVERY.md
+8. **Updated Core Reference Docs (`02-database`, `03-api-contract`, `06-routing`, `07-monitoring`):**
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/final-implementation/docs/02-database.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/final-implementation/docs/03-api-contract.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/final-implementation/docs/06-routing.md
+   - https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/final-implementation/docs/07-monitoring.md
 
 ## Phase 1B Staging Execution Safety Review (`2026-12-13`, Verdict: `C. BLOCKED`) — Priority Links
 
