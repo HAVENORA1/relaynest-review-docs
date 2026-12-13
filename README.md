@@ -9,13 +9,17 @@ Public, documentation-only repository for external AI & owner verification of Re
 
 ## Phase 1B Staging Execution Safety Review (`2026-12-13`, Verdict: `C. BLOCKED`) — Priority Links
 
-1. **Phase 1B Jobs B–G Staging Execution Safety Review (Read-Only Design Audit of `affaa5a5`, D1 Write-Budget Derivation, KV Preservation Analysis, 15 Failure Scenarios & Risk Register):**
+1. **Phase 1B Safety Review Blockers Remediation Report (Branch `fix/phase-1b-safety-review-blockers` @ `79c8c864`, `95/95` Node tests PASS — `rate_limit_windows` in Job B, `OWNER_ADMIN_TOKEN_HASH` ordering in Jobs B/F, Job D `snapshotTodayBudget()`, non-idempotent `POST` retry fix, `Job A` `main`<->`harness` workflow blob sync):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_BLOCKERS_REMEDIATION_REPORT.md
+2. **Phase 1B Blockers Remediation Delta Patch (`affaa5a5` -> `79c8c864`, 6 harness/workflow/test files):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/phase1b_affaa5a5_to_79c8c864.patch
+3. **Phase 1B Jobs B–G Staging Execution Safety Review (Read-Only Design Audit of `affaa5a5`, D1 Write-Budget Derivation, KV Preservation Analysis, 15 Failure Scenarios & Risk Register):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_EXECUTION_SAFETY_REVIEW.md
-2. **Phase 1B Jobs A–G Complete Side-Effect Matrix (Operation-by-Operation `READ_ONLY` / `REVERSIBLE_WRITE` / `IRREVERSIBLE_OR_DESTRUCTIVE` / `UNCERTAIN` Map):**
+4. **Phase 1B Jobs A–G Complete Side-Effect Matrix (Operation-by-Operation `READ_ONLY` / `REVERSIBLE_WRITE` / `IRREVERSIBLE_OR_DESTRUCTIVE` / `UNCERTAIN` Map):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_JOB_SIDE_EFFECT_MATRIX.md
-3. **Phase 1B Fresh Read-Only Staging Preflight Plan (`Check 1–9` Non-Mutating Verification & Ownership Split):**
+5. **Phase 1B Fresh Read-Only Staging Preflight Plan (`Check 1–9` Non-Mutating Verification & Ownership Split):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_STAGING_READ_ONLY_PREFLIGHT_PLAN.md
-4. **Phase 1B Future Execution Approval Gates (`Gate 1–6` Segregated Authorization Templates & Necessity Analysis):**
+6. **Phase 1B Future Execution Approval Gates (`Gate 1–6` Segregated Authorization Templates & Necessity Analysis):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-1b/PHASE_1B_FUTURE_EXECUTION_APPROVAL_GATES.md
 
 ## Phase 1B Review Package (`2026-12-11`) — Priority Links

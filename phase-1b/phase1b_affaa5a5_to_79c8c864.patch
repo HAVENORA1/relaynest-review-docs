@@ -1,0 +1,1413 @@
+diff --git a/.github/workflows/phase1b-staging-verify.yml b/.github/workflows/phase1b-staging-verify.yml
+index 0f8cc47..967a994 100644
+--- a/.github/workflows/phase1b-staging-verify.yml
++++ b/.github/workflows/phase1b-staging-verify.yml
+@@ -178,6 +178,15 @@ jobs:
+             echo "ERROR: $HARNESS_SHA does not descend from immutable main ${EXPECTED_BACKEND_SHA}."
+             exit 1
+           fi
++          if [[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
++            git -C harness fetch --no-tags origin "${GITHUB_SHA}"
++            EXEC_WF_BLOB=$(git -C harness rev-parse "${GITHUB_SHA}:.github/workflows/phase1b-staging-verify.yml")
++            HARNESS_WF_BLOB=$(git -C harness rev-parse "${HARNESS_SHA}:.github/workflows/phase1b-staging-verify.yml")
++            if [ "$EXEC_WF_BLOB" != "$HARNESS_WF_BLOB" ]; then
++              echo "ERROR: WORKFLOW_MAIN_HARNESS_DESYNC: Executing workflow (.github/workflows/phase1b-staging-verify.yml @ ${GITHUB_SHA}, blob ${EXEC_WF_BLOB}) differs from pinned harness commit ${HARNESS_SHA} (blob ${HARNESS_WF_BLOB})."
++              exit 1
++            fi
++          fi
+ 
+           UNTRACKED=$(git -C harness status --porcelain --untracked-files=all)
+           if [ -n "$UNTRACKED" ]; then
+@@ -801,6 +810,7 @@ jobs:
+       PREFLIGHT_CREDENTIALS_COUNT: ${{ needs.job_a_read_only_preflight.outputs.existing_credentials_count }}
+     outputs:
+       staging_url: ${{ steps.deploy.outputs.staging_url }}
++      admin_hash_touched: ${{ steps.admin_lock_status.outputs.admin_hash_touched }}
+ 
+     steps:
+       - name: Checkout immutable backend runtime baseline (05890f7f)
+@@ -927,7 +937,54 @@ jobs:
+           STAGING_HARNESS_JOB=kv-preflight \
+             node "${RUNNER_TEMP}/harness/cli.js"
+ 
+-          # Step 1: Immediately replace OWNER_ADMIN_TOKEN_HASH BEFORE rechecking credentials so no outside admin caller can insert credentials mid-flight.
++          # Step 1: Read-only D1 identity, credential count, and key-gate validation BEFORE touching OWNER_ADMIN_TOKEN_HASH
++          # so preflight/policy/race failures abort without destroying any existing staging owner admin token.
++          D1_META=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
++            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/d1/database/${EXPECTED_D1_UUID}")
++          node -e '
++            const res = JSON.parse(process.argv[1]);
++            if (!res.success || res.result?.uuid !== process.env.EXPECTED_D1_UUID || res.result?.name !== process.env.EXPECTED_D1_NAME) {
++              console.error("Staging D1 identity check failed in Job B (pre-lock).");
++              process.exit(1);
++            }
++          ' "$D1_META"
++
++          PRELOCK_CREDS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
++            --command "SELECT COUNT(*) AS credentials FROM credentials;")
++          PRELOCK_CREDENTIALS_COUNT=$(node -e '
++            const data = JSON.parse(process.argv[1]);
++            const batch = Array.isArray(data) && data.length === 1 ? data[0] : null;
++            if (!batch || typeof batch !== "object" || Array.isArray(batch) || batch.success !== true || !Array.isArray(batch.results) || batch.results.length !== 1) {
++              console.error("Uncertain pre-lock credential check batch in Job B.");
++              process.exit(1);
++            }
++            const row = batch.results[0];
++            if (!row || typeof row.credentials !== "number" || !Number.isSafeInteger(row.credentials) || row.credentials < 0) {
++              console.error("Failed pre-lock credential check query in Job B.");
++              process.exit(1);
++            }
++            process.stdout.write(String(row.credentials));
++          ' "$PRELOCK_CREDS_JSON")
++
++          PRELOCK_SEC_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
++            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${EXPECTED_WORKER_NAME}/secrets")
++          PRELOCK_ENC_PRESENT=$(node -e '
++            const res = JSON.parse(process.argv[1]);
++            if (!res.success || !Array.isArray(res.result)) process.exit(1);
++            process.stdout.write(res.result.some((s) => s.name === "CREDENTIAL_ENCRYPTION_KEY") ? "true" : "false");
++          ' "$PRELOCK_SEC_JSON")
++
++          PRELOCK_DECISION_JSON=$(STAGING_HARNESS_JOB=key-gate \
++            PREFLIGHT_CREDENTIALS_COUNT="${PREFLIGHT_CREDENTIALS_COUNT}" \
++            LIVE_CREDENTIALS_COUNT="${PRELOCK_CREDENTIALS_COUNT}" \
++            LIVE_ENCRYPTION_KEY_PRESENT="${PRELOCK_ENC_PRESENT}" \
++            EXISTING_KEY_POLICY="${{ inputs.existing_encryption_key_policy }}" \
++            CONFIRM_STAGING_WRITE_FREEZE="${{ inputs.confirm_staging_write_freeze }}" \
++            ISOLATED_DATABASE_VERIFIED="true" \
++            node "${RUNNER_TEMP}/harness/cli.js")
++          echo "PRELOCK_KEY_GATE_DECISION=$PRELOCK_DECISION_JSON"
++
++          # Step 2: Acquire exclusive ephemeral admin lock ONLY after read-only pre-lock key-gate succeeds.
+           echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
+           printf 'touched' > "${RUNNER_TEMP}/job_b_admin_state"
+ 
+@@ -962,33 +1019,27 @@ jobs:
+           echo "::add-mask::$EPHEM_HASH"
+           printf '%s' "$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
+ 
+-          # Step 2: Re-verify staging D1 UUID identity & recheck live credentials count AFTER locking external admin writes.
+-          D1_META=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+-            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/d1/database/${EXPECTED_D1_UUID}")
+-          node -e '
+-            const res = JSON.parse(process.argv[1]);
+-            if (!res.success || res.result?.uuid !== process.env.EXPECTED_D1_UUID || res.result?.name !== process.env.EXPECTED_D1_NAME) {
+-              console.error("Staging D1 identity check failed in Job B.");
+-              process.exit(1);
+-            }
+-          ' "$D1_META"
+-
++          # Step 2b: Immediately recheck live credentials & key presence AFTER locking admin access to eliminate TOCTOU races.
+           LIVE_CREDS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+             --command "SELECT COUNT(*) AS credentials FROM credentials;")
+           LIVE_CREDENTIALS_COUNT=$(node -e '
+             const data = JSON.parse(process.argv[1]);
+             const batch = Array.isArray(data) && data.length === 1 ? data[0] : null;
+             if (!batch || typeof batch !== "object" || Array.isArray(batch) || batch.success !== true || !Array.isArray(batch.results) || batch.results.length !== 1) {
+-              console.error("Uncertain live credential recheck batch in Job B.");
++              console.error("Uncertain post-lock credential recheck batch in Job B.");
+               process.exit(1);
+             }
+             const row = batch.results[0];
+             if (!row || typeof row.credentials !== "number" || !Number.isSafeInteger(row.credentials) || row.credentials < 0) {
+-              console.error("Failed live credential recheck query in Job B.");
++              console.error("Failed post-lock credential recheck query in Job B.");
+               process.exit(1);
+             }
+             process.stdout.write(String(row.credentials));
+           ' "$LIVE_CREDS_JSON")
++          if [ "$LIVE_CREDENTIALS_COUNT" != "$PRELOCK_CREDENTIALS_COUNT" ]; then
++            echo "ERROR: CREDENTIAL_RACE_DETECTED between Job B pre-lock (${PRELOCK_CREDENTIALS_COUNT}) and post-lock (${LIVE_CREDENTIALS_COUNT})." >&2
++            exit 1
++          fi
+ 
+           SEC_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+             "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${EXPECTED_WORKER_NAME}/secrets")
+@@ -998,7 +1049,7 @@ jobs:
+             process.stdout.write(res.result.some((s) => s.name === "CREDENTIAL_ENCRYPTION_KEY") ? "true" : "false");
+           ' "$SEC_JSON")
+ 
+-          # Step 3: Evaluate encryption key lifecycle decision cleanly using tested key-gate helper.
++          # Step 3: Evaluate post-lock encryption key lifecycle decision cleanly using tested key-gate helper.
+           DECISION_JSON=$(STAGING_HARNESS_JOB=key-gate \
+             PREFLIGHT_CREDENTIALS_COUNT="${PREFLIGHT_CREDENTIALS_COUNT}" \
+             LIVE_CREDENTIALS_COUNT="${LIVE_CREDENTIALS_COUNT}" \
+@@ -1020,25 +1071,22 @@ jobs:
+             exit 1
+           fi
+ 
+-          # Step 4: Deploy exact commit to relaynest-staging & run smoke verification.
++          # Step 4: Deploy exact commit to relaynest-staging & verify /health (0 writes) + /admin/v1/session with rate_limit_windows cleanup.
+           DEPLOY_OUT=$(pnpm exec wrangler deploy --env staging 2>&1)
+           echo "$DEPLOY_OUT"
+           STAGING_URL=$(echo "$DEPLOY_OUT" | grep -Eo 'https://relaynest-staging\.[^[:space:]]+\.workers\.dev' | head -n 1)
+           test -n "$STAGING_URL"
+           echo "staging_url=$STAGING_URL" >> "$GITHUB_OUTPUT"
+ 
+-          for attempt in 1 2 3 4 5; do
+-            CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${EPHEM_ADMIN}" "${STAGING_URL}/admin/v1/session" || echo "000")
+-            echo "Session smoke attempt $attempt -> HTTP $CODE"
+-            if [ "$CODE" = "200" ]; then
+-              invalidate_job_b_admin_strict
+-              trap - EXIT
+-              exit 0
+-            fi
+-            sleep 3
+-          done
+-          echo "ERROR: Staging /admin/v1/session smoke test failed." >&2
+-          exit 1
++          STAGING_HARNESS_JOB=job-b-smoke \
++          STAGING_URL="$STAGING_URL" \
++          EPHEM_ADMIN="$EPHEM_ADMIN" \
++          RUNTIME_BACKEND_DIR="${GITHUB_WORKSPACE}/backend-runtime/backend" \
++            node "${RUNNER_TEMP}/harness/cli.js"
++
++          invalidate_job_b_admin_strict
++          trap - EXIT
++          exit 0
+ 
+       - name: Verify or complete Job B admin token invalidation fail-closed (always)
+         if: always() && env.ADMIN_HASH_TOUCHED == 'true'
+@@ -1061,6 +1109,19 @@ jobs:
+             exit 1
+           fi
+ 
++      - name: Export Job B admin hash touched state
++        id: admin_lock_status
++        if: always()
++        shell: bash
++        working-directory: ${{ github.workspace }}
++        run: |
++          set -euo pipefail
++          if [ "${ADMIN_HASH_TOUCHED:-false}" = "true" ] || [ -f "${RUNNER_TEMP}/job_b_admin_state" ]; then
++            echo "admin_hash_touched=true" >> "$GITHUB_OUTPUT"
++          else
++            echo "admin_hash_touched=false" >> "$GITHUB_OUTPUT"
++          fi
++
+   job_c_admin_api_tests:
+     name: Job C — Paced Phase 1B Admin API Verification
+     needs: [job_a_read_only_preflight, job_b_deploy_staging]
+@@ -1636,6 +1697,7 @@ jobs:
+       BASELINE_KV_MODELS_PUBLIC_EXPIRATION: ${{ needs.job_a_read_only_preflight.outputs.baseline_kv_models_public_expiration }}
+       BASELINE_KV_MODELS_PUBLIC_METADATA_SHA256: ${{ needs.job_a_read_only_preflight.outputs.baseline_kv_models_public_metadata_sha256 }}
+       UPSTREAM_JOB_B_RESULT: ${{ needs.job_b_deploy_staging.result }}
++      UPSTREAM_JOB_B_ADMIN_HASH_TOUCHED: ${{ needs.job_b_deploy_staging.outputs.admin_hash_touched }}
+       UPSTREAM_JOB_C_RESULT: ${{ needs.job_c_admin_api_tests.result }}
+       UPSTREAM_JOB_D_RESULT: ${{ needs.job_d_provider_tests.result }}
+       UPSTREAM_JOB_E_RESULT: ${{ needs.job_e_d1_budget_tests.result }}
+@@ -1657,20 +1719,10 @@ jobs:
+           npm install -g pnpm@12.22.0
+           pnpm install --frozen-lockfile
+ 
+-      - name: Scramble OWNER_ADMIN_TOKEN_HASH fail-closed & audit D1 parity (encryption key untouched)
++      - name: Audit D1 & KV parity against Job A baseline (read-only)
+         shell: bash
+         run: |
+           set -euo pipefail
+-          # Only OWNER_ADMIN_TOKEN_HASH is scrambled here; CREDENTIAL_ENCRYPTION_KEY is NEVER rotated in Job F.
+-          # Randomizing OWNER_ADMIN_TOKEN_HASH disables any previous staging owner admin token until manually re-bootstrapped.
+-          LOCK_HASH=$(openssl rand -hex 32)
+-          echo "::add-mask::$LOCK_HASH"
+-          if ! printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
+-            echo "FAILED: Job F OWNER_ADMIN_TOKEN_HASH invalidation failed. Re-bootstrap OWNER_ADMIN_TOKEN_HASH manually immediately." >&2
+-            exit 1
+-          fi
+-          echo "OWNER_ADMIN_TOKEN_HASH randomized cleanly (previous owner/CI staging admin tokens disabled; manual re-bootstrap required for interactive owner access)."
+-
+           echo "=== POST-RUN INCOMPLETE JOURNAL & D1 CLEANLINESS CHECK (FAIL-CLOSED) ==="
+           INCOMPLETE_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+             --command "SELECT id, resource_id, created_at FROM audit_events WHERE resource_type = 'staging_verify_run' AND action = 'staging.verify.in_progress';")
+@@ -2020,6 +2072,38 @@ jobs:
+             });
+           '
+ 
++      - name: Scramble OWNER_ADMIN_TOKEN_HASH fail-closed when admin hash was exposed (always)
++        if: always()
++        shell: bash
++        run: |
++          set -euo pipefail
++          # Only OWNER_ADMIN_TOKEN_HASH is conditionally scrambled here; CREDENTIAL_ENCRYPTION_KEY is NEVER rotated in Job F.
++          SHOULD_SCRAMBLE=$(node -e '
++            const b = (process.env.UPSTREAM_JOB_B_RESULT || "").trim();
++            const touched = (process.env.UPSTREAM_JOB_B_ADMIN_HASH_TOUCHED || "").trim();
++            const c = (process.env.UPSTREAM_JOB_C_RESULT || "").trim();
++            const d = (process.env.UPSTREAM_JOB_D_RESULT || "").trim();
++            const e = (process.env.UPSTREAM_JOB_E_RESULT || "").trim();
++            const skipScramble =
++              touched === "false" &&
++              b !== "success" &&
++              c === "skipped" &&
++              d === "skipped" &&
++              e === "skipped";
++            process.stdout.write(skipScramble ? "false" : "true");
++          ')
++          if [ "$SHOULD_SCRAMBLE" = "false" ]; then
++            echo "Skipping OWNER_ADMIN_TOKEN_HASH scramble in Job F: Job B (${UPSTREAM_JOB_B_RESULT}) aborted cleanly before modifying OWNER_ADMIN_TOKEN_HASH (admin_hash_touched=false) and Jobs C/D/E were skipped."
++            exit 0
++          fi
++          LOCK_HASH=$(openssl rand -hex 32)
++          echo "::add-mask::$LOCK_HASH"
++          if ! printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
++            echo "FAILED: Job F OWNER_ADMIN_TOKEN_HASH invalidation failed. Re-bootstrap OWNER_ADMIN_TOKEN_HASH manually immediately." >&2
++            exit 1
++          fi
++          echo "OWNER_ADMIN_TOKEN_HASH randomized cleanly (previous owner/CI staging admin tokens disabled; manual re-bootstrap required for interactive owner access)."
++
+   job_g_recovery_cleanup:
+     name: Job G — Owner-Authorized Abrupt Cancellation Evidence & Exact ID Recovery
+     needs: [job_a_read_only_preflight]
+diff --git a/backend/scripts/phase1b-staging/cli.ts b/backend/scripts/phase1b-staging/cli.ts
+index 2130625..2a65339 100644
+--- a/backend/scripts/phase1b-staging/cli.ts
++++ b/backend/scripts/phase1b-staging/cli.ts
+@@ -10,6 +10,7 @@ import {
+   PacedAdminClient,
+   recoverIncompleteRun,
+   redactSecrets,
++  runJobBPostDeploySmokeCheck,
+ } from './common.js';
+ import { runJobCAdminTests } from './job-c-admin.js';
+ import {
+@@ -136,6 +137,23 @@ async function main(): Promise<void> {
+     const stagingUrl = requireEnv('STAGING_URL');
+     const adminToken = requireEnv('EPHEM_ADMIN');
+ 
++    const d1 = createWranglerD1Executor({
++      databaseName,
++      accountId,
++      apiToken,
++      cwd: proc.env.RUNTIME_BACKEND_DIR?.trim() || proc.cwd(),
++    });
++
++    if (job === 'job-b-smoke') {
++      const res = await runJobBPostDeploySmokeCheck({
++        baseUrl: stagingUrl,
++        adminToken,
++        d1,
++      });
++      console.log(JSON.stringify({ job: 'job-b-smoke', status: 'PASS', ...res }));
++      return;
++    }
++
+     const client = new PacedAdminClient({
+       baseUrl: stagingUrl,
+       adminToken,
+@@ -147,13 +165,6 @@ async function main(): Promise<void> {
+       knownSecrets: secretsToMask,
+     });
+ 
+-    const d1 = createWranglerD1Executor({
+-      databaseName,
+-      accountId,
+-      apiToken,
+-      cwd: proc.env.RUNTIME_BACKEND_DIR?.trim() || proc.cwd(),
+-    });
+-
+     const kvNamespaceId = proc.env.EXPECTED_KV_ID?.trim() || EXPECTED_STAGING_KV_ID;
+     const kv = createCloudflareKvAdapter({
+       accountId,
+diff --git a/backend/scripts/phase1b-staging/common.ts b/backend/scripts/phase1b-staging/common.ts
+index e44ff87..14e00f3 100644
+--- a/backend/scripts/phase1b-staging/common.ts
++++ b/backend/scripts/phase1b-staging/common.ts
+@@ -789,6 +789,15 @@ export interface PacedAdminClientOptions {
+   logFn?: (message: string) => void;
+ }
+ 
++const IDEMPOTENT_TRANSPORT_RETRY_METHODS = new Set([
++  'GET',
++  'HEAD',
++  'OPTIONS',
++  'PUT',
++  'PATCH',
++  'DELETE',
++]);
++
+ export function parseRetryAfterMs(headerVal: string | null, now = Date.now()): number {
+   if (!headerVal) return 0;
+   const trimmed = headerVal.trim();
+@@ -869,6 +878,7 @@ export class PacedAdminClient {
+     path: string,
+     body?: unknown,
+   ): Promise<HttpResponseData> {
++    const upperMethod = method.trim().toUpperCase();
+     const runTask = async (): Promise<HttpResponseData> => {
+       let lastErrorMsg = '';
+       let last429 = false;
+@@ -885,7 +895,7 @@ export class PacedAdminClient {
+         try {
+           res = await this.transport.request(
+             `${this.baseUrl}${path}`,
+-            this.buildRequestInit(method, this.adminToken, body),
++            this.buildRequestInit(upperMethod, this.adminToken, body),
+           );
+           this.lastAdminCompleteMs = Date.now();
+         } catch (err) {
+@@ -893,17 +903,24 @@ export class PacedAdminClient {
+           last429 = false;
+           const rawErr = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+           lastErrorMsg = this.redact(rawErr);
++          if (!IDEMPOTENT_TRANSPORT_RETRY_METHODS.has(upperMethod)) {
++            throw new Error(
++              this.redact(
++                `ADMIN_REQUEST_FAILED: ${upperMethod} ${path} aborted without retry on non-idempotent transport/timeout error (prevents duplicate or untracked creation): ${lastErrorMsg}`,
++              ),
++            );
++          }
+           if (attempt >= this.maxRetries) {
+             throw new Error(
+               this.redact(
+-                `ADMIN_REQUEST_FAILED: ${method} ${path} failed after ${attempt + 1} attempt(s): ${lastErrorMsg}`,
++                `ADMIN_REQUEST_FAILED: ${upperMethod} ${path} failed after ${attempt + 1} attempt(s): ${lastErrorMsg}`,
+               ),
+             );
+           }
+           const delayMs = this.computeRetryDelayMs(attempt, 0);
+           this.logFn(
+             this.redact(
+-              `[PacedAdminClient] ${method} ${path} transient error on attempt ${attempt + 1}/${this.maxRetries + 1} (${lastErrorMsg}); retrying in ${delayMs}ms`,
++              `[PacedAdminClient] ${upperMethod} ${path} transient error on attempt ${attempt + 1}/${this.maxRetries + 1} (${lastErrorMsg}); retrying in ${delayMs}ms`,
+             ),
+           );
+           await this.sleepFn(delayMs);
+@@ -917,14 +934,14 @@ export class PacedAdminClient {
+           if (attempt >= this.maxRetries) {
+             throw new Error(
+               this.redact(
+-                `ADMIN_RATE_LIMIT_EXHAUSTED: ${method} ${path} received HTTP 429 across ${attempt + 1} attempt(s) (last Retry-After=${retryAfterMs}ms).`,
++                `ADMIN_RATE_LIMIT_EXHAUSTED: ${upperMethod} ${path} received HTTP 429 across ${attempt + 1} attempt(s) (last Retry-After=${retryAfterMs}ms).`,
+               ),
+             );
+           }
+           const delayMs = this.computeRetryDelayMs(attempt, retryAfterMs);
+           this.logFn(
+             this.redact(
+-              `[PacedAdminClient] ${method} ${path} hit HTTP 429 on attempt ${attempt + 1}/${this.maxRetries + 1} (Retry-After=${retryAfterMs}ms); sleeping ${delayMs}ms`,
++              `[PacedAdminClient] ${upperMethod} ${path} hit HTTP 429 on attempt ${attempt + 1}/${this.maxRetries + 1} (Retry-After=${retryAfterMs}ms); sleeping ${delayMs}ms`,
+             ),
+           );
+           await this.sleepFn(delayMs);
+@@ -937,8 +954,8 @@ export class PacedAdminClient {
+       throw new Error(
+         this.redact(
+           last429
+-            ? `ADMIN_RATE_LIMIT_EXHAUSTED: ${method} ${path} exhausted retries.`
+-            : `ADMIN_REQUEST_FAILED: ${method} ${path} exhausted retries: ${lastErrorMsg}`,
++            ? `ADMIN_RATE_LIMIT_EXHAUSTED: ${upperMethod} ${path} exhausted retries.`
++            : `ADMIN_REQUEST_FAILED: ${upperMethod} ${path} exhausted retries: ${lastErrorMsg}`,
+         ),
+       );
+     };
+@@ -1056,6 +1073,198 @@ export async function deleteRowsByExactIds(
+   return uniqueIds.length;
+ }
+ 
++export async function snapshotAdminRateLimitWindows(
++  d1: D1Executor,
++): Promise<Map<number, RateLimitWindowSnapshot>> {
++  const rlRows = await d1.query<Record<string, unknown>>(
++    `SELECT scope, window_start, expires_at, count, updated_at
++     FROM rate_limit_windows WHERE scope = 'admin:global';`,
++  );
++  const out = new Map<number, RateLimitWindowSnapshot>();
++  for (const r of rlRows) {
++    const ws = Number(r.window_start);
++    if (Number.isSafeInteger(ws)) {
++      out.set(ws, {
++        scope: String(r.scope),
++        window_start: ws,
++        expires_at: Number(r.expires_at ?? 0),
++        count: Number(r.count ?? 0),
++        updated_at: Number(r.updated_at ?? 0),
++      });
++    }
++  }
++  return out;
++}
++
++export async function restoreAdminRateLimitWindows(
++  d1: D1Executor,
++  baseline: ReadonlyMap<number, RateLimitWindowSnapshot>,
++  startedMs: number,
++): Promise<void> {
++  const startMinuteMs = Math.floor(Math.max(0, startedMs - 60_000) / 60_000) * 60_000;
++  const rows = await d1.query<{ window_start: number }>(
++    `SELECT window_start FROM rate_limit_windows
++     WHERE scope = 'admin:global' AND window_start >= ${startMinuteMs};`,
++  );
++  for (const row of rows) {
++    const ws = Number(row.window_start);
++    if (!Number.isSafeInteger(ws)) continue;
++    const baseWin = baseline.get(ws);
++    if (baseWin) {
++      await d1.execute(
++        `UPDATE rate_limit_windows SET
++           expires_at = ${sqlLit(baseWin.expires_at)},
++           count = ${sqlLit(baseWin.count)},
++           updated_at = ${sqlLit(baseWin.updated_at)}
++         WHERE scope = 'admin:global' AND window_start = ${sqlLit(ws)};`,
++      );
++    } else {
++      await d1.execute(
++        `DELETE FROM rate_limit_windows WHERE scope = 'admin:global' AND window_start = ${sqlLit(ws)};`,
++      );
++    }
++  }
++}
++
++export interface JobBSmokeOptions {
++  baseUrl: string;
++  adminToken: string;
++  d1: D1Executor;
++  transport?: HttpTransport;
++  maxHealthAttempts?: number;
++  maxSessionAttempts?: number;
++  pollIntervalMs?: number;
++  requestTimeoutMs?: number;
++  sleepFn?: (ms: number) => Promise<void>;
++  now?: () => number;
++}
++
++export interface JobBSmokeResult {
++  healthAttempts: number;
++  sessionAttempts: number;
++  environment: string;
++  authenticated: boolean;
++  rateLimitCleaned: boolean;
++}
++
++/**
++ * Verifies post-deploy Worker readiness via zero-write GET /health polling
++ * before running an authenticated GET /admin/v1/session check, while
++ * deterministically restoring/deleting only Job B's admin:global
++ * rate_limit_windows entries in finally.
++ */
++export async function runJobBPostDeploySmokeCheck(
++  options: JobBSmokeOptions,
++): Promise<JobBSmokeResult> {
++  const baseUrl = options.baseUrl.replace(/\/+$/, '');
++  const transport = options.transport ?? createFetchHttpTransport();
++  const maxHealthAttempts = Math.max(1, options.maxHealthAttempts ?? 5);
++  const maxSessionAttempts = Math.max(1, options.maxSessionAttempts ?? 3);
++  const pollIntervalMs = Math.max(0, options.pollIntervalMs ?? 3000);
++  const requestTimeoutMs = Math.max(0, options.requestTimeoutMs ?? 15_000);
++  const sleeper = options.sleepFn ?? sleep;
++  const nowFn = options.now ?? (() => Date.now());
++  const maskList = [options.adminToken];
++
++  const buildSignal = (): AbortSignal | undefined =>
++    requestTimeoutMs > 0 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
++      ? AbortSignal.timeout(requestTimeoutMs)
++      : undefined;
++
++  await options.d1.verifyDatabaseIdentity(EXPECTED_STAGING_D1_NAME, EXPECTED_STAGING_D1_UUID);
++
++  let healthAttempts = 0;
++  let healthOk = false;
++  let lastHealthError = 'no_attempt';
++  for (let attempt = 1; attempt <= maxHealthAttempts; attempt += 1) {
++    healthAttempts = attempt;
++    try {
++      const sig = buildSignal();
++      const res = await transport.request(`${baseUrl}/health`, {
++        method: 'GET',
++        ...(sig ? { signal: sig } : {}),
++      });
++      if (res.status === 200 && res.json?.status === 'ok') {
++        healthOk = true;
++        break;
++      }
++      lastHealthError = `HTTP ${res.status}`;
++    } catch (err) {
++      lastHealthError = redactSecrets(err instanceof Error ? err.message : String(err), maskList);
++    }
++    if (attempt < maxHealthAttempts) {
++      await sleeper(pollIntervalMs);
++    }
++  }
++  if (!healthOk) {
++    throw new Error(
++      redactSecrets(
++        `JOB_B_HEALTH_SMOKE_FAILED: ${baseUrl}/health did not return 200 ok across ${healthAttempts} attempt(s): ${lastHealthError}`,
++        maskList,
++      ),
++    );
++  }
++
++  const startedMs = nowFn();
++  const baselineWindows = await snapshotAdminRateLimitWindows(options.d1);
++  let sessionAttempts = 0;
++  let environment = '';
++  let authenticated = false;
++
++  try {
++    let lastSessionError = 'no_attempt';
++    for (let attempt = 1; attempt <= maxSessionAttempts; attempt += 1) {
++      sessionAttempts = attempt;
++      try {
++        const sig = buildSignal();
++        const res = await transport.request(`${baseUrl}/admin/v1/session`, {
++          method: 'GET',
++          headers: { authorization: `Bearer ${options.adminToken}` },
++          ...(sig ? { signal: sig } : {}),
++        });
++        const data = (res.json?.data ?? null) as Record<string, unknown> | null;
++        if (
++          res.status === 200 &&
++          data?.authenticated === true &&
++          typeof data?.environment === 'string' &&
++          data.environment === 'staging'
++        ) {
++          authenticated = true;
++          environment = data.environment;
++          break;
++        }
++        lastSessionError = `HTTP ${res.status} (env=${String(data?.environment ?? 'unknown')})`;
++        if (res.status !== 401 && res.status !== 503 && res.status !== 429) {
++          break;
++        }
++      } catch (err) {
++        lastSessionError = redactSecrets(err instanceof Error ? err.message : String(err), maskList);
++      }
++      if (attempt < maxSessionAttempts) {
++        await sleeper(pollIntervalMs);
++      }
++    }
++    if (!authenticated) {
++      throw new Error(
++        redactSecrets(
++          `JOB_B_SESSION_SMOKE_FAILED: ${baseUrl}/admin/v1/session verification failed across ${sessionAttempts} attempt(s): ${lastSessionError}`,
++          maskList,
++        ),
++      );
++    }
++  } finally {
++    await restoreAdminRateLimitWindows(options.d1, baselineWindows, startedMs);
++  }
++
++  return {
++    healthAttempts,
++    sessionAttempts,
++    environment,
++    authenticated,
++    rateLimitCleaned: true,
++  };
++}
++
+ export interface SnapshotBudgetRow {
+   utc_date: string;
+   reserved_writes: number;
+@@ -1396,22 +1605,10 @@ export class CleanupTracker {
+     this.baselineExternalHostingMetricIds.clear();
+     for (const r of extMetrics) this.baselineExternalHostingMetricIds.add(String(r.id));
+ 
+-    const rlRows = await this.d1.query<Record<string, unknown>>(
+-      `SELECT scope, window_start, expires_at, count, updated_at
+-       FROM rate_limit_windows WHERE scope = 'admin:global';`,
+-    );
++    const baselineWindows = await snapshotAdminRateLimitWindows(this.d1);
+     this.baselineAdminRateLimitWindows.clear();
+-    for (const r of rlRows) {
+-      const ws = Number(r.window_start);
+-      if (Number.isSafeInteger(ws)) {
+-        this.baselineAdminRateLimitWindows.set(ws, {
+-          scope: String(r.scope),
+-          window_start: ws,
+-          expires_at: Number(r.expires_at ?? 0),
+-          count: Number(r.count ?? 0),
+-          updated_at: Number(r.updated_at ?? 0),
+-        });
+-      }
++    for (const [ws, entry] of baselineWindows.entries()) {
++      this.baselineAdminRateLimitWindows.set(ws, entry);
+     }
+ 
+     if (kvKeysToInspect.length > 0 && !this.kvAdapter) {
+@@ -1906,29 +2103,7 @@ export class CleanupTracker {
+     }
+ 
+     if (this.hasBaselineExternalSnapshot) {
+-      const startMinuteMs = Math.floor(Math.max(0, this.testStartedMs - 60_000) / 60_000) * 60_000;
+-      const rows = await this.d1.query<{ window_start: number }>(
+-        `SELECT window_start FROM rate_limit_windows
+-         WHERE scope = 'admin:global' AND window_start >= ${startMinuteMs};`,
+-      );
+-      for (const row of rows) {
+-        const ws = Number(row.window_start);
+-        if (!Number.isSafeInteger(ws)) continue;
+-        const baseWin = this.baselineAdminRateLimitWindows.get(ws);
+-        if (baseWin) {
+-          await this.d1.execute(
+-            `UPDATE rate_limit_windows SET
+-               expires_at = ${sqlLit(baseWin.expires_at)},
+-               count = ${sqlLit(baseWin.count)},
+-               updated_at = ${sqlLit(baseWin.updated_at)}
+-             WHERE scope = 'admin:global' AND window_start = ${sqlLit(ws)};`,
+-          );
+-        } else {
+-          await this.d1.execute(
+-            `DELETE FROM rate_limit_windows WHERE scope = 'admin:global' AND window_start = ${sqlLit(ws)};`,
+-          );
+-        }
+-      }
++      await restoreAdminRateLimitWindows(this.d1, this.baselineAdminRateLimitWindows, this.testStartedMs);
+     }
+   }
+ 
+diff --git a/backend/scripts/phase1b-staging/job-d-provider.ts b/backend/scripts/phase1b-staging/job-d-provider.ts
+index e1eee91..41573a3 100644
+--- a/backend/scripts/phase1b-staging/job-d-provider.ts
++++ b/backend/scripts/phase1b-staging/job-d-provider.ts
+@@ -71,10 +71,12 @@ export async function runJobDProviderTests(
+   const mockOrigin = validateMockOrigin(options.mockBaseUrl, options.allowInsecureLocalMockForUnitTest);
+   const mockRoot = options.mockBaseUrl.replace(/\/+$/, '');
+   const mockHost = mockOrigin.hostname.toLowerCase();
++  const todayUtc = new Date((options.now ?? Date.now)()).toISOString().slice(0, 10);
+ 
+   try {
+     await d1.verifyDatabaseIdentity(EXPECTED_STAGING_D1_NAME, EXPECTED_STAGING_D1_UUID);
+     await tracker.snapshotBaselineExternalState(['models:public:v1']);
++    await tracker.snapshotTodayBudget(todayUtc);
+     await verifyLiveStagingPreflightGate(client, d1);
+     tracker.markKvMutatedInTest('models:public:v1', 'invalidated');
+     await tracker.flushJournal();
+@@ -86,6 +88,9 @@ export async function runJobDProviderTests(
+     assert(routingRes.status === 200, `GET /routing failed: ${routingRes.status}`);
+ 
+     const origSettings = (settingsRes.json?.data ?? {}) as Record<string, unknown>;
++    const preEnabledWriteGuard =
++      origSettings['security.d1_write_guard_enabled'] === true ||
++      origSettings['security.d1_write_guard_enabled'] === 'true';
+     tracker.trackSettingsSnapshot(origSettings);
+     tracker.trackRoutingSnapshot(routingRes.json?.data as never);
+ 
+@@ -314,6 +319,11 @@ export async function runJobDProviderTests(
+         stream: false,
+       });
+       assert(chatRes.status === 200, `Fallback chat call ${i} failed: ${chatRes.status}`);
++      const fbReqId = chatRes.headers.get('x-request-id') ?? '';
++      if (fbReqId) {
++        tracker.requestIds.add(fbReqId);
++        await tracker.flushJournal();
++      }
+     }
+ 
+     const p1After = await client.admin('GET', `/admin/v1/providers/${p1.provId}`);
+@@ -346,7 +356,7 @@ export async function runJobDProviderTests(
+     await waitForBackgroundWritesSettled(d1, {
+       requestId: sseReqId,
+       expectUsageEvent: true,
+-      expectReservationReconciled: false,
++      expectReservationReconciled: preEnabledWriteGuard,
+       sleepFn: options.sleepFn,
+     });
+     mockPassed.push('mock_sse_stream');
+diff --git a/backend/scripts/phase1b-staging/safety.ts b/backend/scripts/phase1b-staging/safety.ts
+index eda3032..f633606 100644
+--- a/backend/scripts/phase1b-staging/safety.ts
++++ b/backend/scripts/phase1b-staging/safety.ts
+@@ -1079,6 +1079,148 @@ export function auditJobFFailClosedParsingAndParity(jobFBlock: string): void {
+       );
+     }
+   }
++  auditJobFAdminTokenOrdering(jobFBlock);
++}
++
++export interface JobFAdminLockdownInput {
++  jobBResult: string;
++  jobBAdminHashTouched: string;
++  jobCResult: string;
++  jobDResult: string;
++  jobEResult: string;
++}
++
++/**
++ * Determines fail-closed whether Job F must scramble OWNER_ADMIN_TOKEN_HASH.
++ * Skips scrambling ONLY when Job B explicitly reported admin_hash_touched=false
++ * before aborting and Jobs C/D/E were all skipped; any exposure or uncertainty
++ * requires fail-closed scrambling.
++ */
++export function shouldJobFScrambleAdminToken(input: JobFAdminLockdownInput): {
++  scramble: boolean;
++  reason: string;
++} {
++  const bResult = input.jobBResult.trim();
++  const touched = input.jobBAdminHashTouched.trim();
++  const cResult = input.jobCResult.trim();
++  const dResult = input.jobDResult.trim();
++  const eResult = input.jobEResult.trim();
++
++  if (
++    touched === 'false' &&
++    bResult !== 'success' &&
++    cResult === 'skipped' &&
++    dResult === 'skipped' &&
++    eResult === 'skipped'
++  ) {
++    return {
++      scramble: false,
++      reason: `Job B (${bResult || 'unknown'}) aborted before modifying OWNER_ADMIN_TOKEN_HASH and Jobs C/D/E were skipped.`,
++    };
++  }
++  if (touched === 'true') {
++    return {
++      scramble: true,
++      reason: 'Job B marked OWNER_ADMIN_TOKEN_HASH touched; enforcing fail-closed lockdown.',
++    };
++  }
++  if (cResult !== 'skipped' || dResult !== 'skipped' || eResult !== 'skipped') {
++    return {
++      scramble: true,
++      reason: `Upstream mutating job(s) ran (C=${cResult}, D=${dResult}, E=${eResult}); enforcing fail-closed lockdown.`,
++    };
++  }
++  return {
++    scramble: true,
++    reason: `Uncertain or exposed admin hash state (B=${bResult || 'unknown'}, admin_hash_touched=${touched || 'empty'}); failing closed by scrambling OWNER_ADMIN_TOKEN_HASH.`,
++  };
++}
++
++export function verifyMainHarnessWorkflowSync(input: {
++  executingWorkflowBlobSha: string;
++  harnessWorkflowBlobSha: string;
++  executingCommitSha: string;
++  harnessCommitSha: string;
++}): { synced: true; blobSha: string } {
++  if (!SAFE_HEX_SHA_RE.test(input.executingWorkflowBlobSha)) {
++    throw new Error(
++      `WORKFLOW_MAIN_HARNESS_DESYNC: Invalid executing workflow blob SHA "${input.executingWorkflowBlobSha}".`,
++    );
++  }
++  if (!SAFE_HEX_SHA_RE.test(input.harnessWorkflowBlobSha)) {
++    throw new Error(
++      `WORKFLOW_MAIN_HARNESS_DESYNC: Invalid harness workflow blob SHA "${input.harnessWorkflowBlobSha}".`,
++    );
++  }
++  if (input.executingWorkflowBlobSha !== input.harnessWorkflowBlobSha) {
++    throw new Error(
++      `WORKFLOW_MAIN_HARNESS_DESYNC: Executing main workflow (${input.executingCommitSha}, blob ${input.executingWorkflowBlobSha}) differs from pinned harness workflow (${input.harnessCommitSha}, blob ${input.harnessWorkflowBlobSha}). Sync PR #1 into verify/phase-1b-staging-harness and update .github/workflows/phase1b-staging-verify.yml on main.`,
++    );
++  }
++  return { synced: true, blobSha: input.executingWorkflowBlobSha };
++}
++
++export function auditJobAMainHarnessWorkflowSync(jobABlock: string): void {
++  for (const marker of [
++    'WORKFLOW_MAIN_HARNESS_DESYNC',
++    'EXEC_WF_BLOB',
++    'HARNESS_WF_BLOB',
++    'GITHUB_SHA',
++  ]) {
++    if (!jobABlock.includes(marker)) {
++      throw new Error(
++        `JOB_A_MISSING_WORKFLOW_SYNC_GUARD: Job A must verify executing workflow blob matches harness commit via "${marker}".`,
++      );
++    }
++  }
++}
++
++export function auditJobBAdminTokenAndRateLimitSafety(jobBBlock: string): void {
++  const prelockIdx = jobBBlock.indexOf('PRELOCK_CREDENTIALS_COUNT');
++  const prelockGateIdx = jobBBlock.indexOf('LIVE_CREDENTIALS_COUNT="${PRELOCK_CREDENTIALS_COUNT}"');
++  const ephemSecretPutIdx = jobBBlock.indexOf('"$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH');
++  const secretPutIdx = ephemSecretPutIdx >= 0 ? ephemSecretPutIdx : jobBBlock.indexOf('wrangler secret put OWNER_ADMIN_TOKEN_HASH');
++  const postlockRecheckIdx = jobBBlock.indexOf('LIVE_CREDS_JSON=');
++  if (prelockIdx < 0 || prelockGateIdx < 0 || secretPutIdx < 0 || prelockIdx > secretPutIdx || prelockGateIdx > secretPutIdx) {
++    throw new Error(
++      'JOB_B_PRELOCK_KEYGATE_ORDER_VIOLATION: Job B must validate credentials count & key-gate BEFORE mutating OWNER_ADMIN_TOKEN_HASH.',
++    );
++  }
++  if (postlockRecheckIdx < 0 || postlockRecheckIdx < secretPutIdx) {
++    throw new Error(
++      'JOB_B_POSTLOCK_RECHECK_MISSING: Job B must recheck live credentials count AFTER locking OWNER_ADMIN_TOKEN_HASH to prevent TOCTOU races.',
++    );
++  }
++  if (!jobBBlock.includes('admin_hash_touched')) {
++    throw new Error(
++      'JOB_B_MISSING_ADMIN_HASH_TOUCHED_OUTPUT: Job B must export admin_hash_touched output fail-closed.',
++    );
++  }
++  if (!jobBBlock.includes('STAGING_HARNESS_JOB=job-b-smoke')) {
++    throw new Error(
++      'JOB_B_MISSING_RATE_LIMIT_SAFE_SMOKE: Job B must execute STAGING_HARNESS_JOB=job-b-smoke so admin:global rate_limit_windows rows are cleaned up.',
++    );
++  }
++  if (/curl[^\n]*\/admin\/v1\/session/.test(jobBBlock)) {
++    throw new Error(
++      'JOB_B_RAW_SESSION_CURL_VIOLATION: Job B must not invoke raw curl /admin/v1/session without rate_limit_windows cleanup.',
++    );
++  }
++}
++
++export function auditJobFAdminTokenOrdering(jobFBlock: string): void {
++  if (!jobFBlock.includes('UPSTREAM_JOB_B_ADMIN_HASH_TOUCHED')) {
++    throw new Error(
++      'JOB_F_MISSING_ADMIN_HASH_TOUCHED_GATE: Job F must inspect UPSTREAM_JOB_B_ADMIN_HASH_TOUCHED before scrambling OWNER_ADMIN_TOKEN_HASH.',
++    );
++  }
++  const parityIdx = jobFBlock.indexOf('POST-RUN CLEANLINESS, ROUTING & SETTINGS PARITY PASSED');
++  const scrambleIdx = jobFBlock.indexOf('wrangler secret put OWNER_ADMIN_TOKEN_HASH');
++  if (parityIdx < 0 || scrambleIdx < 0 || scrambleIdx < parityIdx) {
++    throw new Error(
++      'JOB_F_ADMIN_LOCKDOWN_ORDER_VIOLATION: Job F must run read-only D1 & KV parity checks before its gated if:always() OWNER_ADMIN_TOKEN_HASH lockdown step.',
++    );
++  }
+ }
+ 
+ export function auditJobAKvBaselineCapture(jobABlock: string): void {
+@@ -1356,8 +1498,10 @@ export function auditWorkflowSecurityPolicy(workflowYaml: string): void {
+   }
+ 
+   auditJobRawDiffGuard(jobA, 'job_a_read_only_preflight');
++  auditJobAMainHarnessWorkflowSync(jobA);
+   const jobB = extractJobBlock(workflowYaml, 'job_b_deploy_staging');
+   auditJobBKvPreflightGate(jobB);
++  auditJobBAdminTokenAndRateLimitSafety(jobB);
+   const jobF = extractJobBlock(workflowYaml, 'job_f_post_run_lockdown');
+   auditJobFFailClosedParsingAndParity(jobF);
+ }
+diff --git a/backend/tests/phase1b-staging-harness.test.ts b/backend/tests/phase1b-staging-harness.test.ts
+index 26880a7..40f51da 100644
+--- a/backend/tests/phase1b-staging-harness.test.ts
++++ b/backend/tests/phase1b-staging-harness.test.ts
+@@ -30,7 +30,10 @@ import {
+   parseRetryAfterMs,
+   recoverIncompleteRun,
+   redactSecrets,
++  restoreAdminRateLimitWindows,
+   type RecoveryEvidenceBundle,
++  runJobBPostDeploySmokeCheck,
++  snapshotAdminRateLimitWindows,
+   verifyLiveStagingPreflightGate,
+   waitForBackgroundWritesSettled,
+   type D1Executor,
+@@ -38,8 +41,11 @@ import {
+ } from '../scripts/phase1b-staging/common';
+ import {
+   auditJobAKvBaselineCapture,
++  auditJobAMainHarnessWorkflowSync,
+   auditJobAMigrationInspectionReadOnly,
++  auditJobBAdminTokenAndRateLimitSafety,
+   auditJobBKvPreflightGate,
++  auditJobFAdminTokenOrdering,
+   auditJobFFailClosedParsingAndParity,
+   auditJobRawDiffGuard,
+   auditPreCheckoutWorkingDirectories,
+@@ -65,9 +71,11 @@ import {
+   parseJobARoutingPoliciesResponse,
+   parseJobASettingsResponse,
+   parseJobATableCountsResponse,
++  shouldJobFScrambleAdminToken,
+   validateHarnessDiffEntries,
+   verifyHarnessCheckoutScope,
+   verifyJobFParityResponses,
++  verifyMainHarnessWorkflowSync,
+   verifyReadOnlyD1MigrationResponses,
+   verifyWorkflowArtifactConsistency,
+ } from '../scripts/phase1b-staging/safety';
+@@ -1782,23 +1790,47 @@ describe('Phase 1B Staging Verification Harness — Safety & Runner Regression S
+     });
+     await expect(always429.admin('GET', '/admin/v1/providers')).rejects.toThrow(/ADMIN_RATE_LIMIT_EXHAUSTED/);
+ 
+-    // Test 3: Repeated network/timeout errors throw ADMIN_REQUEST_FAILED cleanly
+-    const alwaysTimeout = new PacedAdminClient({
++    // Test 3: Non-idempotent POST aborts immediately (1 attempt, zero retries) on timeout while GET retries and fails after maxRetries
++    let postTimeoutCalls = 0;
++    const alwaysTimeoutPost = new PacedAdminClient({
+       baseUrl: 'https://relaynest-staging.example.workers.dev',
+       adminToken: TEST_ADMIN_TOKEN,
+       transport: {
+         async request() {
++          postTimeoutCalls += 1;
+           throw new DOMException(`Timeout Bearer ${TEST_ADMIN_TOKEN}`, 'TimeoutError');
+         },
+       },
+       minIntervalMs: 10,
+-      maxRetries: 1,
++      maxRetries: 3,
+       baseBackoffMs: 10,
+       sleepFn: fakeSleep,
+       logFn: (m) => logs.push(m),
+     });
+-    await expect(alwaysTimeout.admin('POST', '/admin/v1/providers')).rejects.toThrow(/ADMIN_REQUEST_FAILED/);
++    await expect(alwaysTimeoutPost.admin('POST', '/admin/v1/providers')).rejects.toThrow(
++      /ADMIN_REQUEST_FAILED.*non-idempotent/,
++    );
++    expect(postTimeoutCalls).toBe(1);
+     expect(logs.join('\n')).not.toContain(TEST_ADMIN_TOKEN);
++
++    let getTimeoutCalls = 0;
++    const alwaysTimeoutGet = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: {
++        async request() {
++          getTimeoutCalls += 1;
++          throw new DOMException(`Timeout Bearer ${TEST_ADMIN_TOKEN}`, 'TimeoutError');
++        },
++      },
++      minIntervalMs: 10,
++      maxRetries: 2,
++      baseBackoffMs: 10,
++      sleepFn: fakeSleep,
++      logFn: (m) => logs.push(m),
++    });
++    await expect(alwaysTimeoutGet.admin('GET', '/admin/v1/settings')).rejects.toThrow(/ADMIN_REQUEST_FAILED/);
++    expect(getTimeoutCalls).toBe(3);
+   });
+ 
+   it('Finding 5b: waitForBackgroundWritesSettled polls until background waitUntil completes and fails clearly on timeout', async () => {
+@@ -3470,4 +3502,452 @@ describe('Phase 1B Staging Verification Harness — Safety & Runner Regression S
+       auditJobFFailClosedParsingAndParity(jobF.replaceAll('EXPECTED_NATURAL_EXPIRATION', 'OMIT_NAT_EXP')),
+     ).toThrow(/JOB_F_MISSING_KV_TTL_PARITY_GUARD/);
+   });
++
++  it('Blocker 1 — Job B smoke polls /health (0 writes), tests /admin/v1/session, restores rate_limit_windows, and passes Job B -> Job C -> Job F parity', async () => {
++    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const d1 = createSqliteD1Executor(bundle);
++    const kv = createMemoryKvCleanupAdapter(bundle.kv);
++    bundle.db.db.exec(`UPDATE settings SET value_json = '500' WHERE key = 'admin.default_rate_limit_per_min';`);
++
++    // A. Starting with empty rate_limit_windows: Job B -> Job C -> Job F parity must stay 0
++    expect(tableCount(bundle, 'rate_limit_windows')).toBe(0);
++    const appTransport = createAppTransport(app, bundle);
++    let requestIndex = 0;
++    const requestedPaths: string[] = [];
++    const trackingTransport: HttpTransport = {
++      async request(url: string, init: RequestInit) {
++        requestedPaths.push(`${init.method ?? 'GET'} ${new URL(url).pathname}`);
++        requestIndex += 1;
++        // Simulate first /health poll 503 during Worker propagation (0 D1 writes)
++        if (new URL(url).pathname === '/health' && requestIndex === 1) {
++          return {
++            status: 503,
++            headers: new Headers(),
++            text: JSON.stringify({ status: 'degraded' }),
++            json: { status: 'degraded' },
++          };
++        }
++        return appTransport.request(url, init);
++      },
++    };
++
++    const smokeRes = await runJobBPostDeploySmokeCheck({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      d1,
++      transport: trackingTransport,
++      pollIntervalMs: 0,
++    });
++    expect(smokeRes).toEqual({
++      healthAttempts: 2,
++      sessionAttempts: 1,
++      environment: 'staging',
++      authenticated: true,
++      rateLimitCleaned: true,
++    });
++    expect(requestedPaths).toEqual([
++      'GET /health',
++      'GET /health',
++      'GET /admin/v1/session',
++    ]);
++    expect(tableCount(bundle, 'rate_limit_windows')).toBe(0);
++
++    // Chained Job C executes after Job B smoke and restores cleanly -> rate_limit_windows still 0
++    const client = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: appTransport,
++      minIntervalMs: 0,
++    });
++    await runJobCAdminTests(client, d1, { enableAnalyticsRefreshTest: false, kv });
++    expect(tableCount(bundle, 'rate_limit_windows')).toBe(0);
++
++    // B. Pre-existing admin:global rate_limit_windows row MUST have exact count & updated_at preserved
++    const fixedNowMs = 1_700_000_000_000;
++    const minWin = Math.floor(fixedNowMs / 60_000) * 60_000;
++    bundle.db.db.exec(`
++      INSERT INTO rate_limit_windows (scope, window_start, expires_at, count, updated_at)
++      VALUES ('admin:global', ${minWin}, ${minWin + 600_000}, 7, ${fixedNowMs - 5_000});
++    `);
++    const smokeWithPreexisting = await runJobBPostDeploySmokeCheck({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      d1,
++      transport: appTransport,
++      pollIntervalMs: 0,
++      now: () => fixedNowMs,
++    });
++    expect(smokeWithPreexisting.rateLimitCleaned).toBe(true);
++    const preserved = bundle.db.db
++      .prepare(`SELECT count, updated_at FROM rate_limit_windows WHERE scope = 'admin:global' AND window_start = ${minWin};`)
++      .get() as { count: number; updated_at: number };
++    expect(preserved).toEqual({ count: 7, updated_at: fixedNowMs - 5_000 });
++
++    // C. Failure after post-auth rate-limit write (non-staging env) still cleans up admin:global in finally
++    const prodBundle = await createTestEnv({ ENVIRONMENT: 'production' });
++    const prodApp = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const prodD1 = createSqliteD1Executor(prodBundle);
++    await expect(
++      runJobBPostDeploySmokeCheck({
++        baseUrl: 'https://relaynest-staging.example.workers.dev',
++        adminToken: TEST_ADMIN_TOKEN,
++        d1: prodD1,
++        transport: createAppTransport(prodApp, prodBundle),
++        pollIntervalMs: 0,
++      }),
++    ).rejects.toThrow(/JOB_B_SESSION_SMOKE_FAILED/);
++    expect(tableCount(prodBundle, 'rate_limit_windows')).toBe(0);
++
++    // D. Chained Job A -> Job B -> Job F parity check verifies rate_limit_windows == 0
++    const baselineSnap = await snapshotAdminRateLimitWindows(d1);
++    expect(baselineSnap.size).toBe(1);
++    await restoreAdminRateLimitWindows(d1, baselineSnap, fixedNowMs);
++  });
++
++  it('Blocker 2 & 5 — OWNER_ADMIN_TOKEN_HASH validation ordering (Jobs B & F) and main <-> harness workflow sync guard', async () => {
++    // 1. Job F fail-closed admin scramble gating truth table
++    expect(
++      shouldJobFScrambleAdminToken({
++        jobBResult: 'failure',
++        jobBAdminHashTouched: 'false',
++        jobCResult: 'skipped',
++        jobDResult: 'skipped',
++        jobEResult: 'skipped',
++      }),
++    ).toMatchObject({ scramble: false });
++
++    expect(
++      shouldJobFScrambleAdminToken({
++        jobBResult: 'cancelled',
++        jobBAdminHashTouched: 'false',
++        jobCResult: 'skipped',
++        jobDResult: 'skipped',
++        jobEResult: 'skipped',
++      }),
++    ).toMatchObject({ scramble: false });
++
++    for (const exposedCase of [
++      {
++        jobBResult: 'failure',
++        jobBAdminHashTouched: 'true',
++        jobCResult: 'skipped',
++        jobDResult: 'skipped',
++        jobEResult: 'skipped',
++      },
++      {
++        jobBResult: 'failure',
++        jobBAdminHashTouched: '',
++        jobCResult: 'skipped',
++        jobDResult: 'skipped',
++        jobEResult: 'skipped',
++      },
++      {
++        jobBResult: 'success',
++        jobBAdminHashTouched: 'true',
++        jobCResult: 'success',
++        jobDResult: 'skipped',
++        jobEResult: 'skipped',
++      },
++      {
++        jobBResult: 'success',
++        jobBAdminHashTouched: 'false',
++        jobCResult: 'skipped',
++        jobDResult: 'skipped',
++        jobEResult: 'skipped',
++      },
++    ]) {
++      expect(shouldJobFScrambleAdminToken(exposedCase)).toMatchObject({ scramble: true });
++    }
++
++    // 2. Main <-> harness workflow blob sync helper
++    const blobA = 'a'.repeat(40);
++    const blobB = 'b'.repeat(40);
++    expect(
++      verifyMainHarnessWorkflowSync({
++        executingWorkflowBlobSha: blobA,
++        harnessWorkflowBlobSha: blobA,
++        executingCommitSha: '1'.repeat(40),
++        harnessCommitSha: '2'.repeat(40),
++      }),
++    ).toEqual({ synced: true, blobSha: blobA });
++
++    expect(() =>
++      verifyMainHarnessWorkflowSync({
++        executingWorkflowBlobSha: blobA,
++        harnessWorkflowBlobSha: blobB,
++        executingCommitSha: '1'.repeat(40),
++        harnessCommitSha: '2'.repeat(40),
++      }),
++    ).toThrow(/WORKFLOW_MAIN_HARNESS_DESYNC/);
++
++    // 3. Static workflow audits reject regressions in actual phase1b-staging-verify.yml
++    const fsMod = 'node:fs/promises';
++    const fs = (await import(fsMod)) as { readFile(p: URL, enc: 'utf8'): Promise<string> };
++    const wfYaml = await fs.readFile(new URL('../../.github/workflows/phase1b-staging-verify.yml', import.meta.url), 'utf8');
++    const jobA = extractJobBlock(wfYaml, 'job_a_read_only_preflight');
++    const jobB = extractJobBlock(wfYaml, 'job_b_deploy_staging');
++    const jobF = extractJobBlock(wfYaml, 'job_f_post_run_lockdown');
++
++    expect(() => auditJobAMainHarnessWorkflowSync(jobA)).not.toThrow();
++    expect(() => auditJobBAdminTokenAndRateLimitSafety(jobB)).not.toThrow();
++    expect(() => auditJobFAdminTokenOrdering(jobF)).not.toThrow();
++
++    expect(() =>
++      auditJobAMainHarnessWorkflowSync(jobA.replaceAll('WORKFLOW_MAIN_HARNESS_DESYNC', 'IGNORED')),
++    ).toThrow(/JOB_A_MISSING_WORKFLOW_SYNC_GUARD/);
++
++    expect(() =>
++      auditJobBAdminTokenAndRateLimitSafety(
++        jobB.replace('STAGING_HARNESS_JOB=job-b-smoke', 'echo skip smoke') + '\ncurl "${STAGING_URL}/admin/v1/session"\n',
++      ),
++    ).toThrow(/JOB_B_MISSING_RATE_LIMIT_SAFE_SMOKE|JOB_B_RAW_SESSION_CURL_VIOLATION/);
++
++    expect(() =>
++      auditJobBAdminTokenAndRateLimitSafety(
++        jobB.replaceAll('PRELOCK_CREDENTIALS_COUNT', 'REMOVED_PRELOCK'),
++      ),
++    ).toThrow(/JOB_B_PRELOCK_KEYGATE_ORDER_VIOLATION/);
++
++    expect(() =>
++      auditJobBAdminTokenAndRateLimitSafety(
++        jobB.replace('LIVE_CREDS_JSON=', 'REMOVED_POSTLOCK='),
++      ),
++    ).toThrow(/JOB_B_POSTLOCK_RECHECK_MISSING/);
++
++    expect(() =>
++      auditJobFAdminTokenOrdering(jobF.replaceAll('UPSTREAM_JOB_B_ADMIN_HASH_TOUCHED', 'REMOVED_GATE')),
++    ).toThrow(/JOB_F_MISSING_ADMIN_HASH_TOUCHED_GATE/);
++  });
++
++  it('Blocker 3 — Job D snapshotTodayBudget() restores absent and pre-existing d1_write_budget_daily across pass, abort, and Job G crash recovery when guard is enabled', async () => {
++    const fixedNowMs = Date.UTC(2026, 11, 13, 10, 0, 0);
++    const todayUtc = new Date(fixedNowMs).toISOString().slice(0, 10);
++
++    // Case A: d1_write_guard_enabled=true & empty d1_write_budget_daily -> restores back to 0 rows
++    const bundleA = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const appA = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const d1A = createSqliteD1Executor(bundleA);
++    const kvA = createMemoryKvCleanupAdapter(bundleA.kv);
++    const clientA = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: createAppTransport(appA, bundleA),
++      minIntervalMs: 0,
++    });
++    bundleA.db.db.exec(`
++      UPDATE settings SET value_json = 'true' WHERE key = 'security.d1_write_guard_enabled';
++      UPDATE settings SET value_json = '500' WHERE key = 'admin.default_rate_limit_per_min';
++    `);
++    installStagingMockResponses(mockFetch);
++
++    await runJobDProviderTests(clientA, d1A, {
++      mockBaseUrl: 'https://mock.relaynest.test',
++      kv: kvA,
++      now: () => fixedNowMs,
++      sleepFn: async () => {},
++    });
++    expect(tableCount(bundleA, 'd1_write_budget_daily')).toBe(0);
++    expect(tableCount(bundleA, 'd1_write_reservations')).toBe(0);
++
++    // Case B: d1_write_guard_enabled=true & pre-existing todayUtc row -> restores exact pre-existing values after pass AND mid-run abort
++    const bundleB = await createTestEnv({ ENVIRONMENT: 'staging' });
++    const appB = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
++    const d1B = createSqliteD1Executor(bundleB);
++    const kvB = createMemoryKvCleanupAdapter(bundleB.kv);
++    const clientB = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      transport: createAppTransport(appB, bundleB),
++      minIntervalMs: 0,
++    });
++    bundleB.db.db.exec(`
++      UPDATE settings SET value_json = 'true' WHERE key = 'security.d1_write_guard_enabled';
++      UPDATE settings SET value_json = '500' WHERE key = 'admin.default_rate_limit_per_min';
++      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
++      VALUES ('${todayUtc}', 0, 14, 14, 0, ${fixedNowMs - 10_000});
++    `);
++
++    await runJobDProviderTests(clientB, d1B, {
++      mockBaseUrl: 'https://mock.relaynest.test',
++      kv: kvB,
++      now: () => fixedNowMs,
++      sleepFn: async () => {},
++    });
++    const rowAfterPass = bundleB.db.db
++      .prepare(`SELECT utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at FROM d1_write_budget_daily WHERE utc_date = '${todayUtc}';`)
++      .get() as Record<string, unknown>;
++    expect(rowAfterPass).toEqual({
++      utc_date: todayUtc,
++      reserved_writes: 0,
++      observed_writes: 14,
++      estimated_writes: 14,
++      highest_stage_alert: 0,
++      updated_at: fixedNowMs - 10_000,
++    });
++    expect(tableCount(bundleB, 'd1_write_reservations')).toBe(0);
++
++    // Abort mid-SSE stream (throws on /s/sse after fallback gateway calls already mutated d1_write_budget_daily)
++    mockFetch.setDefault((input, init) => {
++      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
++      if (url.includes('/s/sse')) return jsonResponse({ error: 'sse failed' }, 500);
++      if (url.includes('nonexistent-p1b-probe.invalid')) return Promise.reject(new TypeError('DNS fail'));
++      if (url.includes('/s/401')) return jsonResponse({ error: { message: 'Invalid' } }, 401);
++      if (url.includes('/s/403-json')) return jsonResponse({ error: { message: 'Forbidden' } }, 403);
++      if (url.includes('/s/403-waf')) return new Response('<html>WAF</html>', { status: 403 });
++      if (url.includes('/s/429')) return jsonResponse({ error: { message: 'RL' } }, 429, { 'retry-after': '45' });
++      if (url.includes('/s/503')) return jsonResponse({ error: { message: '503' } }, 503);
++      if (url.includes('/s/timeout')) return Promise.reject(new DOMException('Aborted', 'AbortError'));
++      if (url.includes('/s/ok') && typeof init?.body === 'string' && !init.body.includes('"stream":true')) {
++        return jsonResponse({
++          id: 'chat-ok',
++          object: 'chat.completion',
++          choices: [{ index: 0, message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
++          usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
++        });
++      }
++      return jsonResponse({ error: 'unexpected' }, 500);
++    });
++    await expect(
++      runJobDProviderTests(clientB, d1B, {
++        mockBaseUrl: 'https://mock.relaynest.test',
++        kv: kvB,
++        now: () => fixedNowMs,
++        sleepFn: async () => {},
++      }),
++    ).rejects.toThrow(/Mock SSE failed/i);
++    const rowAfterAbort = bundleB.db.db
++      .prepare(`SELECT utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at FROM d1_write_budget_daily WHERE utc_date = '${todayUtc}';`)
++      .get() as Record<string, unknown>;
++    expect(rowAfterAbort).toEqual(rowAfterPass);
++    expect(tableCount(bundleB, 'd1_write_reservations')).toBe(0);
++
++    // Case C: Flushed Job D manifest records shouldRestoreTodayBudget & recovers via Job G recoverIncompleteRun
++    const crashTracker = new CleanupTracker(clientB, d1B, {
++      runId: 'p1b_jobd_budget_crash',
++      jobName: 'd',
++      kv: kvB,
++      now: () => fixedNowMs,
++    });
++    crashTracker.markStart();
++    await crashTracker.snapshotBaselineExternalState(['models:public:v1']);
++    await crashTracker.snapshotTodayBudget(todayUtc);
++    await crashTracker.flushJournal('staging.verify.in_progress');
++    expect(crashTracker.toManifest().shouldRestoreTodayBudget).toBe(true);
++    expect(crashTracker.toManifest().todayBudgetDate).toBe(todayUtc);
++    expect(crashTracker.toManifest().todayBudgetSnapshot?.observed_writes).toBe(14);
++    bundleB.db.db.exec(`UPDATE d1_write_budget_daily SET observed_writes = 99, estimated_writes = 99 WHERE utc_date = '${todayUtc}';`);
++    await recoverIncompleteRun(clientB, d1B, {
++      targetRunId: 'p1b_jobd_budget_crash',
++      ownerAuthorized: true,
++      kv: kvB,
++      now: () => fixedNowMs,
++      preserveEvidence: () => {},
++    });
++    const rowAfterRecovery = bundleB.db.db
++      .prepare(`SELECT utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at FROM d1_write_budget_daily WHERE utc_date = '${todayUtc}';`)
++      .get() as Record<string, unknown>;
++    expect(rowAfterRecovery).toEqual(rowAfterPass);
++    bundleB.db.db.exec(`DELETE FROM audit_events WHERE id = 'aud_p1b_jobd_budget_crash';`);
++  });
++
++  it('Blocker 4 — PacedAdminClient never retries non-idempotent POST on timeout/network errors, retries POST on HTTP 429, and retries idempotent GET/PATCH/DELETE on timeout', async () => {
++    const sleepCalls: number[] = [];
++    const logs: string[] = [];
++    const sleepFn = async (ms: number) => {
++      sleepCalls.push(ms);
++    };
++
++    // 1. POST (case-insensitive 'post' & 'POST') on TimeoutError / AbortError / TypeError -> MUST fail after 1 call
++    for (const methodName of ['POST', 'post']) {
++      let calls = 0;
++      const client = new PacedAdminClient({
++        baseUrl: 'https://relaynest-staging.example.workers.dev',
++        adminToken: TEST_ADMIN_TOKEN,
++        minIntervalMs: 0,
++        maxRetries: 3,
++        baseBackoffMs: 25,
++        sleepFn,
++        logFn: (m) => logs.push(m),
++        transport: {
++          async request() {
++            calls += 1;
++            throw new DOMException(`Timed out Bearer ${TEST_ADMIN_TOKEN}`, 'AbortError');
++          },
++        },
++      });
++      await expect(client.admin(methodName, '/admin/v1/providers', { name: 'x' })).rejects.toThrow(
++        /ADMIN_REQUEST_FAILED: POST \/admin\/v1\/providers aborted without retry/,
++      );
++      expect(calls).toBe(1);
++    }
++
++    // 2. POST on HTTP 429 STILL retries (rate-limit middleware runs BEFORE handler) & succeeds on attempt 2
++    let post429Calls = 0;
++    const clientPost429 = new PacedAdminClient({
++      baseUrl: 'https://relaynest-staging.example.workers.dev',
++      adminToken: TEST_ADMIN_TOKEN,
++      minIntervalMs: 0,
++      maxRetries: 2,
++      baseBackoffMs: 25,
++      sleepFn,
++      randomFn: () => 0,
++      transport: {
++        async request() {
++          post429Calls += 1;
++          if (post429Calls === 1) {
++            return {
++              status: 429,
++              headers: new Headers({ 'retry-after': '1' }),
++              text: '{}',
++              json: {},
++            };
++          }
++          return {
++            status: 201,
++            headers: new Headers(),
++            text: JSON.stringify({ data: { id: 'prv_1' } }),
++            json: { data: { id: 'prv_1' } },
++          };
++        },
++      },
++    });
++    const post429Res = await clientPost429.admin('POST', '/admin/v1/providers', { name: 'y' });
++    expect(post429Res.status).toBe(201);
++    expect(post429Calls).toBe(2);
++
++    // 3. Idempotent methods (GET, PATCH, DELETE) STILL retry transient TimeoutError & succeed on attempt 2
++    for (const idempMethod of ['GET', 'PATCH', 'DELETE'] as const) {
++      let attemptCount = 0;
++      const clientIdemp = new PacedAdminClient({
++        baseUrl: 'https://relaynest-staging.example.workers.dev',
++        adminToken: TEST_ADMIN_TOKEN,
++        minIntervalMs: 0,
++        maxRetries: 2,
++        baseBackoffMs: 15,
++        sleepFn,
++        randomFn: () => 0,
++        logFn: (m) => logs.push(m),
++        transport: {
++          async request() {
++            attemptCount += 1;
++            if (attemptCount === 1) {
++              throw new DOMException('Transient socket timeout', 'TimeoutError');
++            }
++            return {
++              status: 200,
++              headers: new Headers(),
++              text: JSON.stringify({ data: { ok: true } }),
++              json: { data: { ok: true } },
++            };
++          },
++        },
++      });
++      const okRes = await clientIdemp.admin(idempMethod, '/admin/v1/settings');
++      expect(okRes.status).toBe(200);
++      expect(attemptCount).toBe(2);
++    }
++
++    expect(logs.join('\n')).not.toContain(TEST_ADMIN_TOKEN);
++  });
+ });
