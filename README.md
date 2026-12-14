@@ -5,7 +5,7 @@ Public, documentation-only repository for external AI & owner verification of Re
 - **Scope:** Documentation & audit reports only (**zero secrets, tokens, private source code, or binaries**).
 - **Source Repositories (Separate Dual-Repo Architecture):**
   - Backend: `HAVENORA1/RelayNest` (`main` merged `feat/account-architecture` @ `2c016331` + Live Production Deploy & Hardening `b3ac0d7` / `81c0cb0` / `025b928` — **Staging E2E Runs `49130107241` & `49207565938` PASS**, **Prod Preflight Run `49197356823` PASS**, **Live Production Deploy Runs `49198873232` & `49206496774` PASS** at `https://relaynest.bhoukal.workers.dev`)
-  - Mobile (Private): `HAVENORA1/Tikala` (`main` merged `feat/account-architecture` @ `c75148be` + Release Signing `386b1ca6` — **Mobile CI Run `49133204688` PASS**, **Signed Release APK/AAB Run `49191604893` PASS**: analyzer `0` issues, `125` tests, APK `54.1MB` / AAB `53.1MB`)
+  - Mobile (Private): `HAVENORA1/Tikala` (`main` merged `feat/account-architecture` @ `c75148be` + Release Signing `386b1ca6` + Live QA Fix `85d1086` — **Mobile CI Runs `49133204688` & `49224920128` PASS**, **Final Signed Release APK/AAB Run `49230580911` PASS**: analyzer `0` issues, `125` tests, APK `54.1MB` / AAB `53.1MB`)
 
 ## Phase 4 — Staging Deploy, Main Merges, Android Release Signing & Live Production Deploy (`2026-12-14`) — Priority Links
 
