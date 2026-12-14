@@ -19,6 +19,8 @@ Public, documentation-only repository for external AI & owner verification of Re
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-4/RELAYNEST_FINAL_REMAINING_WORK_STATUS.md
 5. **Updated Android Release Readiness Report (Signed APK/AAB Run `49191604893`, SHA-256 Checksums & `apksigner`/`jarsigner` Proof):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-4/RELAYNEST_ANDROID_RELEASE_READINESS.md
+6. **Live Physical QA & Model Params Bug Fix Report (`Tikala` `85d1086`, CI Run `49224920128` PASS, Live Groq Streaming + Params Verification):**
+   https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-4/PHASE_4_LIVE_QA_AND_MODEL_PARAMS_FIX_REPORT.md
 
 ## Account Architecture & Stages 5–7 Final Implementation (`2026-12-13`, Feature Branches COMPLETE) — Priority Links
 
