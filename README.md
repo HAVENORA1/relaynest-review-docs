@@ -4,18 +4,18 @@ Public, documentation-only repository for external AI & owner verification of Re
 
 - **Scope:** Documentation & audit reports only (**zero secrets, tokens, private source code, or binaries**).
 - **Source Repositories (Separate Dual-Repo Architecture):**
-  - Backend: `HAVENORA1/RelayNest` (`main` merged `feat/account-architecture` @ `2c016331` + Live Production Deploy `b3ac0d7` — **Staging E2E Run `49130107241` PASS**, **Prod Preflight Run `49197356823` PASS**, **Live Production Deploy Run `49198873232` PASS** at `https://relaynest.test33y.workers.dev`)
+  - Backend: `HAVENORA1/RelayNest` (`main` merged `feat/account-architecture` @ `2c016331` + Live Production Deploy `b3ac0d7` & `81c0cb0` — **Staging E2E Run `49130107241` PASS**, **Prod Preflight Run `49197356823` PASS**, **Live Production Deploy Runs `49198873232` & `49206496774` PASS** at `https://relaynest.bhoukal.workers.dev`)
   - Mobile (Private): `HAVENORA1/Tikala` (`main` merged `feat/account-architecture` @ `c75148be` + Release Signing `386b1ca6` — **Mobile CI Run `49133204688` PASS**, **Signed Release APK/AAB Run `49191604893` PASS**: analyzer `0` issues, `125` tests, APK `54.1MB` / AAB `53.1MB`)
 
 ## Phase 4 — Staging Deploy, Main Merges, Android Release Signing & Live Production Deploy (`2026-12-14`) — Priority Links
 
 1. **Phase 4 Completion & Comprehensive Status Report (Stages 4.1–4.5 Evidence, Live Prod & Remaining Owner Actions):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-4/PHASE_4_COMPLETION_AND_STATUS_REPORT.md
-2. **Production Deployment Runbook (Live `https://relaynest.test33y.workers.dev` State, Re-Deploy & App Onboarding):**
+2. **Production Deployment Runbook (Live `https://relaynest.bhoukal.workers.dev` State, Re-Deploy & App Onboarding):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-4/PRODUCTION_DEPLOYMENT_RUNBOOK.md
-3. **Updated Final Execution Status Report (Gates 0–6, Stage 7 & Phase 4.1–4.4 Ledger):**
+3. **Updated Final Execution Status Report (Gates 0–6, Stage 7 & Phase 4.1–4.5 Ledger):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-4/RELAYNEST_FINAL_EXECUTION_STATUS.md
-4. **Updated Final Remaining Work Status (Post-Merge / Post-Staging / Post-Release-Signing Owner Steps):**
+4. **Updated Final Remaining Work Status (Live Prod, Clean `main` & Owner Onboarding Steps):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-4/RELAYNEST_FINAL_REMAINING_WORK_STATUS.md
 5. **Updated Android Release Readiness Report (Signed APK/AAB Run `49191604893`, SHA-256 Checksums & `apksigner`/`jarsigner` Proof):**
    https://raw.githubusercontent.com/HAVENORA1/relaynest-review-docs/main/phase-4/RELAYNEST_ANDROID_RELEASE_READINESS.md
